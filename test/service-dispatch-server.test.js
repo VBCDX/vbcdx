@@ -100,9 +100,12 @@ test("the plan: its own user and dirs, one env file with the control-plane-mode 
   assert.equal(p.listen, "127.0.0.1:8080");
   assert.deepEqual(p.check, [EXEC, "check", "--env-file", ENV]);
   assert.deepEqual(p.csr, [EXEC, "link", "csr", "--key-out", `${STATE}/link.key`, "--csr-out", `${STATE}/link.csr`]);
-  // 0.0.0.0 can't be dialled: the hint says which address to put there.
+  // 0.0.0.0 can't be dialled: the hint says which address to put there. The manifest is a flag the
+  // command needs and the installer cannot write: it is named, and the report says where it ships.
   assert.equal(p.link.services_add,
-    `vbcdx-control services add dispatch --url https://<this host's address>:8443/vbcdx/v1 --csr ${STATE}/link.csr --cert-out dispatch.crt`);
+    `vbcdx-control services add dispatch --url https://<this host's address>:8443/vbcdx/v1 --csr ${STATE}/link.csr --cert-out dispatch.crt --manifest <the dispatch manifest>`);
+  assert.equal(p.link.manifest, "docs/manifests/dispatch.json");
+  assert.equal(p.link.doc, "docs/dispatch-server.md");
   const named = plan(host(), release(), ["--link-listen", "dispatch.lan:9443", "--control-url", "https://cp.lan:8443",
     "--listen", "127.0.0.1:9090", "--public-url", "https://dispatch.example"]);
   assert.match(named.link.services_add, /--url https:\/\/dispatch\.lan:9443\/vbcdx\/v1 /);
@@ -515,10 +518,12 @@ test("a dry run shows the plan and the link step, writes nothing and carries no 
 });
 
 // The human install output prints the step that gets the certificate (it was only in --json).
+// The step names the manifest flag and where the file comes from, so a reader is never handed a
+// command that is missing a required flag.
 test("install prints next: while the link certificate is missing, on a rerun too, and not once it is in", () => {
   const h = host();
   const first = install(h, release());
-  const NEXT = /^  next: On the control host: vbcdx-control services add dispatch --url https:\/\/<this host's address>:8443\/vbcdx\/v1 .*then rerun this install with --service-cert dispatch\.crt\.$/m;
+  const NEXT = /^  next: On the control host: vbcdx-control services add dispatch --url https:\/\/<this host's address>:8443\/vbcdx\/v1 .*--manifest <the dispatch manifest> \(this package ships that manifest at docs\/manifests\/dispatch\.json; docs\/dispatch-server\.md has the full command.*then rerun this install with --service-cert dispatch\.crt\.$/m;
   assert.match(humanReport("install", first.report), NEXT);
   const again = install(h, release());
   assert.equal(again.code, 0);

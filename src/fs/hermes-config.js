@@ -141,7 +141,7 @@ function readDoc(absPath) {
   try {
     doc = parsePy(raw);
   } catch (err) {
-    return { exists: true, raw, doc: null, why: `cannot be read as Hermes reads it: ${err && err.message ? err.message : err}` };
+    return { exists: true, raw, doc: null, why: `cannot be read as Hermes reads it: ${err.message}` };
   }
   return { exists: true, raw, doc: doc == null ? {} : doc };
 }
@@ -187,7 +187,7 @@ export function classifyHermesConfig(absPath, renderedContent, recordedEntry) {
   } catch (err) {
     // Not editable the way Hermes reads it (see mergeConfig): refuse, never guess.
     return { cls: "conflict", content: renderedContent, record, recordChanged: true,
-      note: `cannot be edited in place (${err && err.message ? err.message : err}); ${WHOLE_FILE}` };
+      note: `cannot be edited in place (${err.message}); ${WHOLE_FILE}` };
   }
 
   let owned;

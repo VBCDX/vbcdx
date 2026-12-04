@@ -16,7 +16,7 @@ import { closeSync, copyFileSync, lstatSync, mkdirSync, openSync, readSync, read
 import { isAbsolute, join, relative } from "node:path";
 import { configError } from "../errors.js";
 
-const byName = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
+const byName = (a, b) => (a < b ? -1 : 1);
 
 function fileSha256(path) {
   const h = createHash("sha256");

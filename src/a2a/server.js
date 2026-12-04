@@ -114,7 +114,7 @@ export function createRequestHandler({ configuredBaseUrl } = {}) {
     const headOnly = method === "HEAD";
     if (method !== "GET" && !headOnly) {
       res.writeHead(405, { "content-type": `${JSON_MEDIA_TYPE}; charset=utf-8`, allow: "GET, HEAD" });
-      res.end(headOnly ? undefined : JSON.stringify({ error: "method_not_allowed" }) + "\n");
+      res.end(JSON.stringify({ error: "method_not_allowed" }) + "\n");
       return;
     }
 
@@ -153,7 +153,6 @@ export function createRequestHandler({ configuredBaseUrl } = {}) {
       }
       if (!isKnownRole(id)) return notFound(res, headOnly);
       const card = getAgentCard(id, baseUrl);
-      if (!card) return notFound(res, headOnly);
       return sendJson(res, 200, card, A2A_MEDIA_TYPE, { headOnly });
     }
 

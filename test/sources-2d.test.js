@@ -13,7 +13,7 @@ import { fileURLToPath } from "node:url";
 import { spawnSync, execFileSync } from "node:child_process";
 import { validateSources, SHORTHANDS, checkGitUrl } from "../src/sources/config.js";
 import { gitEnv, readToken } from "../src/sources/git.js";
-import { fetchSources } from "../src/sources/fetch.js";
+import { fetchSources, NPM_PASSTHROUGH } from "../src/sources/fetch.js";
 import { readLock } from "../src/sources/lock.js";
 import { treeDigest } from "../src/sources/tree.js";
 import { EXIT } from "../src/errors.js";
@@ -431,7 +431,21 @@ test("npm runs with no caller secret, empty configs, an explicit registry, and w
   assert.equal(vars.npm_config_registry, "https://registry.npmjs.org/");
   assert.notEqual(vars.HOME, process.env.HOME);
   assert.notEqual(vars.npm_config_userconfig, vars.npm_config_globalconfig);
-  const allowed = ["PATH", "HOME", "PWD", "SHLVL", "_", "OLDPWD"];
+  // Where programs are and how to reach the network — the product's own list, so the two cannot
+  // drift apart by a typo — plus what the shell running `npm` sets for itself.
+  const allowed = ["HOME", "PWD", "SHLVL", "_", "OLDPWD", ...NPM_PASSTHROUGH];
+  // The list is pinned, not just imported: a name added to it widens what npm may see, and that is
+  // a decision for a person, so it fails here until the test is edited and reviewed with it.
+  assert.deepEqual(NPM_PASSTHROUGH,
+    ["PATH", "HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "NO_PROXY", "no_proxy"],
+    "the environment npm may see is the product's rule: a name added to it needs a test edit");
+  // And the other half of "nothing else": a proxy the caller set arrives with the caller's value,
+  // so this cannot be satisfied by passing nothing at all.
+  for (const name of NPM_PASSTHROUGH) {
+    if (name !== "PATH" && typeof process.env[name] === "string") {
+      assert.equal(vars[name], process.env[name], `${name} reaches npm as the caller set it`);
+    }
+  }
   // Node copies its own NODE_V8_COVERAGE into every child it starts, a child with a replaced
   // environment included. So when this test itself runs under coverage npm sees that one
   // variable, with this process's value; in a run without coverage it must not be there.

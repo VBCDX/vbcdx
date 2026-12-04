@@ -33,10 +33,12 @@
 // message genuinely contain a typed value — the same path the fixture reads — and the assertions
 // below require it to come back as "<argument 2>" while the rest of the path survives.
 //
-// Not claimed here: the crash-path arms below stay unreachable, so branches stay below 100
-// (lines and functions reach 100). They are a source decision with its own panel:
-// bin/vbcdx.js:398 / :399 (`e && e.stack ? … : []` and `… : String(e)`), and
-// bin/vbcdx-dev-agents.js:125 / :126, and bin/a2a-server.js:27 (`… : String(err)`).
+// Not claimed here: the crash-path arms that a value with no `.message`/`.stack` would take. They
+// are claimed in test/bin-plain-throw.test.js, which drives them with a fixture that throws a
+// plain string (this file's fixture throws a real ENOENT, so it always takes the first arm):
+// bin/vbcdx.js:434 / :435 (`e && e.stack ? … : []` and `… : String(e)`) and
+// bin/vbcdx-dev-agents.js:125 / :126. That file also drives bin/a2a-server.js:27, the pack-load
+// catch, whose `… : String(err)` arm the skill catalogue's bare `readFileSync` reaches.
 // bin/a2a-server.js:36 is NOT one: coverage-v2v3-g3.test.js:255 takes the 8080 arm.
 import { test } from "node:test";
 import assert from "node:assert/strict";

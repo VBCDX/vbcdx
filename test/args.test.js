@@ -66,3 +66,16 @@ test("parseVbcdxArgs: --lock must be absolute, and --store goes with it", () => 
   assert.equal(ok.lock, "/abs/vbcdx.lock.json");
   assert.equal(ok.store, "/abs/store");
 });
+
+test("parseVbcdxArgs: install mcp takes an org id, and --instance only there", () => {
+  const o = parseVbcdxArgs(["install", "mcp", "acme", "--harness=claude", "--instance=two"]);
+  assert.equal(o.kind, "mcp");
+  assert.deepEqual(o.names, ["acme"]);
+  assert.equal(o.instance, "two");
+  // The same grammar the relay's own --org takes (A-Z a-z 0-9 _ -, 1-64).
+  const ok = parseVbcdxArgs(["remove", "mcp", "a_b-9", "--harness=claude"]);
+  assert.deepEqual(ok.names, ["a_b-9"]);
+  assert.throws(() => parseVbcdxArgs(["install", "mcp", "a b", "--harness=claude"]), /mcp needs an org id/);
+  assert.throws(() => parseVbcdxArgs(["remove", "mcp", "a/b", "--harness=claude"]), /mcp needs an org id/);
+  assert.throws(() => parseVbcdxArgs(["install", "mcp"]), /needs a name|mcp needs an org id/);
+});

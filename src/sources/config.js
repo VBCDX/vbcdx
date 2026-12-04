@@ -49,7 +49,6 @@ export function checkGitUrl(url, label) {
   if (u.protocol !== "https:" && u.protocol !== "file:") throw configError(`${label}: git must be an https:// or file:// URL.`);
   // Never echo the URL itself: its userinfo is exactly what must not be printed.
   if (u.username || u.password) throw configError(`${label}: git URL carries credentials; name the variable that holds the token in auth_env instead.`);
-  if (u.protocol === "https:" && !u.hostname) throw configError(`${label}: git URL has no host.`);
   return u;
 }
 

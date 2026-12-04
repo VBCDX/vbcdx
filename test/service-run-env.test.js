@@ -75,7 +75,9 @@ test("the real host runs the command the fixed PATH finds, never one an inherite
     `import { realSystem } from ${JSON.stringify(system)};
      const sys = realSystem();
      const out = { status: sys.run("true", []).status, env: sys.run("env", []).stdout,
-       svc: sys.run("env", [], { vbcdxEnv: true }).stdout };
+       svc: sys.run("env", [], { vbcdxEnv: true }).stdout,
+       // env: what an installer-set value (the chosen record's socket) arrives as.
+       given: sys.run("env", [], { vbcdxEnv: true, env: { VBCDX_SIDECAR: "vbcdx+unix:///run/user/1000/vbcdx/default.sock" } }).stdout };
      // As root (the euid check is the only thing that differs): HOME is the passwd entry's.
      process.geteuid = () => 0;
      out.root = sys.run("env", []).stdout;
@@ -91,6 +93,8 @@ test("the real host runs the command the fixed PATH finds, never one an inherite
   // The caller's HOME unless this runs as root. vbcdxEnv adds the caller's VBCDX_* and nothing else.
   assert.ok(lines(out.env).includes(`HOME=${process.geteuid() === 0 ? userInfo().homedir : dir}`), out.env);
   assert.ok(lines(out.svc).includes("VBCDX_AGENTS_TOKEN=TOKEN_CANARY"), out.svc);
+  // A value the installer adds reaches the child, whether or not the caller had that name.
+  assert.ok(lines(out.given).includes("VBCDX_SIDECAR=vbcdx+unix:///run/user/1000/vbcdx/default.sock"), out.given);
   assert.ok(!out.svc.includes("CANARY_VALUE"), out.svc);
   assert.ok(lines(out.root).includes(`HOME=${userInfo().homedir}`), out.root);
   assert.notEqual(userInfo().homedir, dir);

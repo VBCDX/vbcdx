@@ -171,7 +171,7 @@ test("doctor: a harness entry edited since the install is reported as edited", (
 test("remove: an unknown kind is refused (exit 2)", () => {
   const ctx = ctxFor("claude");
   seed(ctx);
-  assert.throws(() => remove(ctx, "plugin", "x"), isErr(EXIT.CONFIG, /^Unknown kind "plugin": use agent, skill or tool\.$/));
+  assert.throws(() => remove(ctx, "plugin", "x"), isErr(EXIT.CONFIG, /^Unknown kind "plugin": use agent, skill, tool or mcp\.$/));
 });
 
 // commands.js 453: a missing package alone (no harness entry, no variables) makes the tool not ok.

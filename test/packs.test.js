@@ -11,6 +11,7 @@ import { fileURLToPath } from "node:url";
 import { validatePackDeclaration, validateRoleDescriptor, readPack, PACK_DECLARATION_FILE } from "../src/packs/load.js";
 import { EXIT } from "../src/errors.js";
 import { buildCatalog, loadCatalog } from "../src/packs/catalog.js";
+import { redactTyped } from "../src/shown.js";
 import { FIXTURE_PACK, FIXTURE_PACK_DIR, FIXTURE_IDS, PACK_ARG } from "./helpers/fixture-pack.js";
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
@@ -235,6 +236,31 @@ test("buildCatalog: roles in pack order; a role id, pack name, skill or document
   const dev = merged.skills.bySlug.get("development");
   assert.deepEqual([...dev.skills.keys()], ["SHARED.MD", "WRITING-NOTES.MD"]);
   assert.equal(dev.skills.get("SHARED.MD").pack, "s-one");
+});
+
+// A clash used to name both packs by their directory. When the two packs sit under a typed
+// --store, the value backstop turns both directories into "<argument N>", so the reader cannot
+// tell the sources apart. The message names the source kind and its ref instead: a name, which
+// the backstop leaves alone.
+test("a pack-name clash names each source, not a directory a typed value hides", () => {
+  const store = join(tmp(), "store");
+  const gitDir = join(store, "dev-agents@" + "a".repeat(40));
+  const dirDir = join(store, "dev-agents-local@dir-0123456789abcdef");
+  tinyPack(gitDir, { pkg: "@example/dev-agents", packName: "dev-agents" });
+  tinyPack(dirDir, { pkg: "@example/dev-agents-copy", packName: "dev-agents" });
+  const sha = "a".repeat(40);
+  const lock = { path: join(store, "vbcdx.lock.json"), store, sources: [
+    { name: "dev-agents", kinds: ["agents"], git: "https://git.example.org/acme/dev-agents.git", ref: "main", sha,
+      path: `dev-agents@${sha}`, digest: `sha256:${"b".repeat(64)}`, absDir: gitDir },
+    { name: "dev-agents-local", kinds: ["agents"], dir: "../dev-agents-plugin", sha: null,
+      path: "dev-agents-local@dir-0123456789abcdef", digest: `sha256:${"c".repeat(64)}`, absDir: dirDir },
+  ] };
+  const message = (() => { try { loadCatalog([], { lock }); } catch (err) { return err.message; } })();
+  assert.match(message, /^Two agent packs are named dev-agents: git source dev-agents@aaaaaaa and dir source dev-agents-local\. Load only one of them\.$/);
+  // Neither label is a path, and the typed store still redacts anything path-shaped it meets.
+  assert.ok(!message.includes(store), "the clash names no typed store path");
+  const typed = ["--store", store];
+  assert.equal(redactTyped(message, typed), message, "the backstop leaves the source labels alone");
 });
 
 test("loadCatalog: --pack values resolve by path or name; the same pack named twice loads once", () => {

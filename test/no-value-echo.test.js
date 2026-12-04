@@ -4,6 +4,7 @@
 // the kind or the position instead, and quote a word only when it is name-shaped.
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -11,9 +12,14 @@ import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   INSTALL_COMMON, SIDECAR_ONLY, CONTROL_ONLY, DISPATCH_ONLY, KEYHOLE_ONLY,
-  REMOVE_OPTIONS, LIST_OPTIONS, DOCTOR_OPTIONS, SERVICE_OPTIONS,
+  REMOVE_OPTIONS, LIST_OPTIONS, DOCTOR_OPTIONS, SERVICE_OPTIONS, parseServiceArgs,
 } from "../src/service/args.js";
+import { humanPlan, humanReport, redactInstance, runService, shownReport } from "../src/service/index.js";
+import { buildPlan, parseDispatch, parseKeyhole, PROFILES } from "../src/service/plan.js";
+import { fakeSystem } from "../src/service/system.js";
 import { NOT_SHOWN, redactTyped, shownOption, shownWord, word } from "../src/shown.js";
+import { keypair, signFile } from "./helpers/minisign-signer.js";
+import { tempDir } from "./helpers/temp-dir.js";
 import { FIXTURE_PACK_DIR } from "./helpers/fixture-pack.js";
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
@@ -29,6 +35,12 @@ const SHAPES = [
   ['~/SECRET9TILDE"Q\\Z', "SECRET9TILDE"], // ~, a quote and a backslash: JSON-escaping rewrites it
 ];
 
+// The registry every case is pointed at. A service install asks npm for `@vbcdx/sidecar` before it
+// plans anything, and the child environment keeps npm's registry settings (src/service/system.js's
+// kept()), so setting both here reaches npm whatever the host's ~/.npmrc says. It is not a URL npm
+// can dial: it refuses at once, where a dead host:port would stall the scan for npm's retry time.
+const NO_REGISTRY = "not-a-url";
+
 // A private HOME and cwd, and an `npm` that fails at once, so no case reaches a registry or a
 // real install: every case is a dry run or read-only.
 function sandbox() {
@@ -40,7 +52,8 @@ function sandbox() {
   // A harness home and a real config file, so the rows that load a pack get as far as planning.
   mkdirSync(join(home, ".claude"));
   writeFileSync(join(home, "cfg.env"), `VBCDX_AGENTS_BASE_DIR=${home}/state\nVBCDX_AGENTS_CREDENTIALS_DIR=${home}/creds\nVBCDX_AGENTS_CLAUDE_CONFIG_DIR=${home}/.claude\n`);
-  const env = { PATH: `${bin}:${process.env.PATH}`, HOME: home, XDG_RUNTIME_DIR: home, TMPDIR: home };
+  const env = { PATH: `${bin}:${process.env.PATH}`, HOME: home, XDG_RUNTIME_DIR: home, TMPDIR: home,
+    npm_config_registry: NO_REGISTRY, "npm_config_@vbcdx:registry": NO_REGISTRY };
   const run = (b, argv) => spawnSync(process.execPath, [join(ROOT, "bin", b), ...argv], { encoding: "utf8", env, cwd: home, timeout: 30000 });
   return { home, run };
 }
@@ -150,6 +163,190 @@ for (const [value, core] of SHAPES) {
   });
 }
 
+// The one string a user reads where the installer withholds a value. It is the same one the rest of
+// the CLI already prints for a typed word (shownWord), so nothing new reaches the terminal.
+test("the withheld value reads <not shown>, and redactInstance touches only the instance's own shapes", () => {
+  assert.equal(NOT_SHOWN, "<not shown>");
+  // A version and words that contain the value between other characters are not the instance.
+  for (const keep of ["0.1.0-dev.13", "no 0.1.0-dev.7 release", "the dev-null device", "developer", "a cat sat on a mat"]) {
+    assert.equal(redactInstance(keep, "dev"), keep, keep);
+  }
+  const dev = (t) => redactInstance(t, "dev");
+  assert.equal(dev("  dir 0700 vbcdx:vbcdx /var/lib/vbcdx/dev"), `  dir 0700 vbcdx:vbcdx /var/lib/vbcdx/${NOT_SHOWN}`);
+  assert.equal(dev("  listen unix:/run/vbcdx/dev.sock"), `  listen unix:/run/vbcdx/${NOT_SHOWN}.sock`);
+  assert.equal(dev("  listen unix:/run/vbcdx/dev.admin.sock"), `  listen unix:/run/vbcdx/${NOT_SHOWN}.admin.sock`);
+  assert.equal(dev("/etc/systemd/system/vbcdx-sidecar-dev.service"), `/etc/systemd/system/vbcdx-sidecar-${NOT_SHOWN}.service`);
+  assert.equal(dev("vbcdx-sidecar-dev.service"), `vbcdx-sidecar-${NOT_SHOWN}.service`);
+  assert.equal(dev("--instance dev --instance-dir /etc/vbcdx/dev"), `--instance ${NOT_SHOWN} --instance-dir /etc/vbcdx/${NOT_SHOWN}`);
+  assert.equal(dev("--instance=dev"), `--instance=${NOT_SHOWN}`);
+  assert.equal(dev('"instance": "dev"'), `"instance": "${NOT_SHOWN}"`);
+  assert.equal(dev("Description=vbcdx sidecar (instance dev)"), `Description=vbcdx sidecar (instance ${NOT_SHOWN})`);
+  // A record installed with --service none: the service action's error quotes the value after the
+  // service word, not after `instance `, so it has its own rule; another sentence keeps it.
+  assert.equal(dev('sidecar "dev" was installed with --service none: run it in the foreground.'),
+    `sidecar "${NOT_SHOWN}" was installed with --service none: run it in the foreground.`);
+  assert.equal(dev('sidecar "dev" was installed with --service systemd: run it'),
+    'sidecar "dev" was installed with --service systemd: run it');
+  // A bare value is not a line shape: redactInstance leaves it; a report's own `instance` field is
+  // compared as a value by shownReport instead.
+  assert.equal(dev("dev"), "dev");
+  assert.equal(shownReport({ instance: "dev", unit: "vbcdx-sidecar-dev.service" }, "dev").instance, NOT_SHOWN);
+  // The default was not typed, so nothing is redacted for it.
+  assert.equal(shownReport({ instance: "default", unit: "vbcdx-sidecar-default.service" }, "default").instance, "default");
+  // The directory segment is the instance wherever it sits in a path; the rest of the path stays.
+  assert.equal(dev("  file 0640 root:vbcdx /etc/vbcdx/dev/sidecar.toml"), `  file 0640 root:vbcdx /etc/vbcdx/${NOT_SHOWN}/sidecar.toml`);
+  // The service's own directory and the shared library root are not the instance, even when the
+  // instance is spelled like them.
+  for (const name of ["sidecar", "lib", "vbcdx"]) {
+    for (const keep of ["  dir 0755 root:root /usr/local/lib/vbcdx", "  binary 0755 /usr/local/lib/vbcdx/sidecar/0.1.0/vbcdx-svc"]) {
+      assert.equal(redactInstance(keep, name), keep, `${name}: ${keep}`);
+    }
+  }
+  // The directories a plan does put it under: each profile root, the user state root, and a
+  // user-scope socket under the caller's runtime directory.
+  assert.equal(dev("/etc/vbcdx/dev/sidecar.toml"), `/etc/vbcdx/${NOT_SHOWN}/sidecar.toml`);
+  assert.equal(dev("/home/u/.vbcdx/services/dev"), `/home/u/.vbcdx/services/${NOT_SHOWN}`);
+  assert.equal(dev("/run/user/1000/vbcdx/dev.sock"), `/run/user/1000/vbcdx/${NOT_SHOWN}.sock`);
+  // The unit names the same state dir itself (StateDirectory=), which the plan prints with it.
+  assert.equal(dev("StateDirectory=vbcdx/dev"), `StateDirectory=vbcdx/${NOT_SHOWN}`);
+  // A one-letter instance rewrites its shapes and no other word.
+  assert.equal(redactInstance("a cat sat on a mat", "a"), "a cat sat on a mat");
+  assert.equal(redactInstance("/var/lib/vbcdx/a", "a"), `/var/lib/vbcdx/${NOT_SHOWN}`);
+});
+
+// A plan reached with no npm and no registry: --from is a release signed here with a test key, and
+// planInstall is given that key. The scan above cannot reach the planner for a typed instance (each
+// of its service rows is refused at npm), so this row is the one that proves the plan's own text,
+// and the one that fails if the redaction is taken away.
+const signedRelease = (key, version = "0.1.0") => {
+  const root = tempDir("vbcdx-echo-rel-");
+  const files = {};
+  for (const name of ["vbcdx-sidecar", "vbcdx-svc"]) {
+    const rel = `@vbcdx/sidecar-linux-x64-gnu/bin/${name}`;
+    mkdirSync(join(root, dirname(rel)), { recursive: true });
+    const body = Buffer.from(`#!/bin/sh\n# ${name} ${version}\n`);
+    writeFileSync(join(root, rel), body, { mode: 0o755 });
+    files[rel] = createHash("sha256").update(body).digest("hex");
+  }
+  const sums = Buffer.from(JSON.stringify({ schema: 1, package: "@vbcdx/sidecar", version, files }));
+  writeFileSync(join(root, "checksums.json"), sums);
+  writeFileSync(join(root, "checksums.json.minisig"), signFile(key, sums, `vbcdx-release @vbcdx/sidecar ${version}`));
+  return root;
+};
+
+// One fake root for the whole test: remove and doctor read the record the install wrote, and the
+// install itself never touches this host.
+const echoRoot = fakeSystem(tempDir("vbcdx-echo-sys-"));
+const echoDeps = (key) => ({ trustedKeys: [key.pub], platformId: "linux-x64-gnu",
+  host: { uid: 0, home: "/root", runtimeDir: null }, sys: echoRoot });
+
+test("a plan names an instance only when the caller did not type it", () => {
+  const key = keypair(31);
+  const from = signedRelease(key);
+  // planInstall reads the instance's record; a fake root keeps that off this host's /root.
+  const run = (argv) => runService(parseServiceArgs(["install", "service", "sidecar", "--from", from, "--dry-run", ...argv]), echoDeps(key));
+  const head = (text) => text.split("\n")[0];
+  for (const argv of [[`--instance=${HEX}`], ["--instance", HEX]]) {
+    const { report, kind } = run(argv);
+    const text = humanReport(kind, report);
+    // The whole line, so the row cannot pass by never reaching the plan.
+    assert.equal(head(text), `Planned install service sidecar 0.1.0 (linux-x64-gnu, system) as instance ${NOT_SHOWN}`, argv.join(" "));
+    assert.ok(!text.includes(HEX), text);
+    // The paths the plan embeds it in say the same thing.
+    assert.ok(text.includes(`  dir 0700 vbcdx:vbcdx /var/lib/vbcdx/${NOT_SHOWN}`), text);
+    assert.ok(text.includes(`  listen unix:/run/vbcdx/${NOT_SHOWN}.sock`), text);
+    assert.ok(text.includes(`/etc/systemd/system/vbcdx-sidecar-${NOT_SHOWN}.service`), text);
+    // --json is the same answer, at every depth: the field says the value was not shown, and a
+    // consumer that parses it gets that sentence rather than a value it could mistake for the one
+    // it typed. The report the installer works from still names the instance.
+    const shown = shownReport(report, HEX);
+    assert.equal(shown.instance, NOT_SHOWN);
+    assert.ok(!JSON.stringify(shown).includes(HEX), JSON.stringify(shown));
+    assert.equal(report.instance, HEX);
+    assert.equal(report.unit.name, `vbcdx-sidecar-${HEX}.service`);
+  }
+  // Not typed: the flag naming the default, and no flag at all. Both still name it.
+  for (const argv of [["--instance=default"], []]) {
+    const { report, kind } = run(argv);
+    const text = humanReport(kind, report);
+    assert.equal(head(text), "Planned install service sidecar 0.1.0 (linux-x64-gnu, system) as instance default", argv.join(" "));
+    assert.ok(text.includes("/var/lib/vbcdx/default"), text);
+  }
+});
+
+// The same answer for every installable service: each profile writes its own unit text, and three
+// of them name their state dir with their own prefix (StateDirectory=vbcdx-control/<i>,
+// vbcdx-dispatch/<i>, vbcdx-keyhole/<i>). A sidecar-only row cannot see a per-profile shape.
+test("every installable service withholds a typed instance in the human plan and in --json", () => {
+  const release = { version: "0.1.0", package: "@vbcdx/sidecar", platform: "linux-x64-gnu",
+    signature: { keyId: "1F1F1F1F1F1F1F1F", trustedComment: "vbcdx-release @vbcdx/sidecar 0.1.0" },
+    binaries: [{ name: "vbcdx-svc", sha256: "0".repeat(64), path: "/rel/vbcdx-svc", bytes: Buffer.alloc(0) }] };
+  const host = { uid: 0, home: "/root", runtimeDir: null };
+  const dispatch = parseDispatch({ linkListen: "127.0.0.1:7444", controlUrl: "https://control.example:8443",
+    publicUrl: "https://dispatch.example" }, true);
+  const keyhole = parseKeyhole({ linkListen: "127.0.0.1:7444", controlUrl: "https://control.example:8443",
+    publicUrl: "https://keyhole.example", controlCa: "/etc/ssl/control-ca.pem" }, true);
+  for (const service of Object.keys(PROFILES)) {
+    const plan = buildPlan({ service, instance: HEX, release, serviceManager: "systemd", listen: null, start: false, host,
+      dispatch: service === "dispatch-server" ? dispatch : null, keyhole: service === "keyhole-server" ? keyhole : null });
+    const text = humanPlan(plan);
+    assert.ok(!text.includes(HEX), `${service}: ${text}`);
+    const shown = shownReport({ dryRun: true, ...plan }, HEX);
+    assert.ok(!JSON.stringify(shown).includes(HEX), `${service}: ${JSON.stringify(shown)}`);
+    // The unit's own StateDirectory names the profile's state root, then the instance.
+    const state = PROFILES[service].stateRoot.split("/").pop();
+    assert.ok(shown.unit.text.includes(`StateDirectory=${state}/${NOT_SHOWN}`), `${service}: ${shown.unit.text}`);
+    // The plan the installer works from still names it.
+    assert.ok(plan.unit.text.includes(`StateDirectory=${state}/${HEX}`), service);
+    assert.equal(plan.instance, HEX);
+  }
+});
+
+// The other commands that name the instance: a real install in the fake root, then remove and
+// doctor over it, human and --json.
+test("remove and doctor say the same about a typed instance, and keep the default's name", () => {
+  const key = keypair(31);
+  const from = signedRelease(key);
+  const run = (argv) => runService(parseServiceArgs(argv), echoDeps(key));
+  const head = (text) => text.split("\n")[0];
+  run(["install", "service", "sidecar", "--from", from, `--instance=${HEX}`, "--no-start"]);
+
+  const remove = run(["remove", "service", "sidecar", `--instance=${HEX}`, "--dry-run"]);
+  assert.equal(remove.kind, "remove");
+  const removeText = humanReport(remove.kind, remove.report);
+  assert.ok(!removeText.includes(HEX), removeText);
+  assert.ok(removeText.includes(`delete /etc/vbcdx/${NOT_SHOWN}/sidecar.toml`), removeText);
+  assert.ok(removeText.includes(`vbcdx-sidecar-${NOT_SHOWN}.service`), removeText);
+  assert.ok(!JSON.stringify(shownReport(remove.report, HEX)).includes(HEX));
+
+  const doctor = run(["doctor", "--service", "sidecar", `--instance=${HEX}`]);
+  assert.equal(doctor.kind, "doctor");
+  const doctorText = humanReport(doctor.kind, doctor.report);
+  assert.equal(head(doctorText), `doctor sidecar (${NOT_SHOWN}, 0.1.0): problems found`);
+  assert.ok(!doctorText.includes(HEX), doctorText);
+  assert.ok(doctorText.includes(`/var/lib/vbcdx/${NOT_SHOWN}`), doctorText);
+  assert.ok(!JSON.stringify(shownReport(doctor.report, HEX)).includes(HEX));
+
+  // The path a user runs because something is already wrong: an interrupted install leaves its
+  // files without a record, so doctor reports the partial state. That branch quotes the instance
+  // it looked for (`no sidecar instance "<i>" is recorded`), in the human form and in --json.
+  const partial = fakeSystem(tempDir("vbcdx-echo-partial-"));
+  const partialRun = (argv) => runService(parseServiceArgs(argv), { ...echoDeps(key), sys: partial });
+  partialRun(["install", "service", "sidecar", "--from", from, `--instance=${HEX}`, "--no-start"]);
+  rmSync(partial.path(join("root", ".vbcdx", "manifests", "installation.json")));
+  const broken = partialRun(["doctor", "--service", "sidecar", `--instance=${HEX}`]);
+  const brokenText = humanReport(broken.kind, broken.report);
+  assert.equal(head(brokenText), `doctor sidecar (${NOT_SHOWN}, not installed): problems found`);
+  assert.ok(!brokenText.includes(HEX), brokenText);
+  assert.ok(brokenText.includes(`no sidecar instance "${NOT_SHOWN}" is recorded`), brokenText);
+  assert.ok(!JSON.stringify(shownReport(broken.report, HEX)).includes(HEX), JSON.stringify(shownReport(broken.report, HEX)));
+
+  // The default instance was not typed: both commands name it, and the paths carry it.
+  run(["install", "service", "sidecar", "--from", from, "--no-start"]);
+  const plain = run(["doctor", "--service", "sidecar", "--instance=default"]);
+  assert.match(head(humanReport(plain.kind, plain.report)), /^doctor sidecar \(default, 0\.1\.0\): problems found$/);
+});
+
 test("usage errors still name the option, the word or the position, and exit 2", () => {
   const { home, run } = sandbox();
   try {
@@ -188,6 +385,64 @@ test("an error raised after parsing names the argument's position, not its value
   } finally {
     rmSync(home, { recursive: true, force: true });
   }
+});
+
+// The instance is name-shaped by definition (1-32 of a-z, 0-9, -), so redactTyped's word rule
+// would quote it in an error. remove, doctor and the downgrade refusal all quote it in their own
+// message; a service command's error withholds it the same way its report does.
+test("a service error withholds a name-shaped instance, not just a hex one", () => {
+  const { home, run } = sandbox();
+  try {
+    for (const argv of [["remove", "service", "sidecar", "--instance=mysecret9", "--dry-run"],
+      ["doctor", "--service", "sidecar", "--instance=mysecret9"]]) {
+      const r = run("vbcdx.js", argv);
+      assert.notEqual(r.status, 0, argv.join(" "));
+      assert.ok(!(r.stdout + r.stderr).includes("mysecret9"), r.stderr);
+      assert.match(r.stderr, /No sidecar instance "<not shown>" is installed/, argv.join(" "));
+    }
+    // `config service` is a service command whose parser leaves --instance in passthrough, so the
+    // error handler reads it from there: a name-shaped value is withheld like any other command's.
+    for (const argv of [["config", "service", "sidecar", "--instance=mysecret9", "status"],
+      ["config", "service", "sidecar", "--instance", "mysecret9", "status"],
+      ["config", "service", "keyhole", "--instance=mysecret9", "status"]]) {
+      const r = run("vbcdx.js", argv);
+      assert.notEqual(r.status, 0, argv.join(" "));
+      assert.ok(!(r.stdout + r.stderr).includes("mysecret9"), r.stderr);
+      assert.match(r.stderr, /No sidecar instance "<not shown>" is installed/, argv.join(" "));
+    }
+    // A value that is not name-shaped keeps the backstop's marker: its position, not <not shown>.
+    // That is what these three printed before the extraction, and it stays.
+    for (const [argv, marker] of [
+      [["config", "service", "sidecar", `--instance=${HEX}`, "status"], "<argument 4>"],
+      [["config", "service", "sidecar", "--instance", HEX, "status"], "<argument 5>"],
+      [["config", "service", "keyhole", `--instance=${HEX}`, "status"], "<argument 4>"]]) {
+      const r = run("vbcdx.js", argv);
+      assert.notEqual(r.status, 0, argv.join(" "));
+      assert.ok(!(r.stdout + r.stderr).includes(HEX), r.stderr);
+      assert.ok(r.stderr.includes(`No sidecar instance "${marker}" is installed`), r.stderr);
+    }
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+// The record a `--service none` install leaves has no unit, so the service action's error quotes
+// the instance after the service word. Nothing else can reach that record here (a real install
+// needs a signed release the CLI trusts), so the test runs the two steps bin/vbcdx.js runs on a
+// service-command error over the message the real serviceAction throws.
+test("a record installed with --service none withholds its instance in the service error", () => {
+  const key = keypair(31);
+  const from = signedRelease(key);
+  const sys = fakeSystem(tempDir("vbcdx-echo-none-"));
+  const run = (argv) => runService(parseServiceArgs(argv), { ...echoDeps(key), sys });
+  run(["install", "service", "sidecar", "--from", from, "--instance=mysecret9", "--service", "none", "--no-start"]);
+  const argv = ["service", "sidecar", "status", "--instance=mysecret9"];
+  assert.throws(() => run(argv), (e) => {
+    const printed = redactTyped(redactInstance(e.message, "mysecret9"), argv);
+    assert.equal(printed, `sidecar "${NOT_SHOWN}" was installed with --service none: run it in the foreground.`);
+    assert.ok(!printed.includes("mysecret9"), printed);
+    return true;
+  });
 });
 
 // The parsers on their own, without the CLI's redaction: each parser message must be safe by

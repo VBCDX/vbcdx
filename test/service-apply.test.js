@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, readlinkSync, renameSync, rmdirSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, readlinkSync, renameSync, rmdirSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import fs from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { createServer } from "node:net";
@@ -44,7 +44,7 @@ const release = (version = "0.1.0") => writeRelease(tempDir("vbcdx-rel-"), versi
 // vbcdx yet, and group vbcdx is the test's own group (the one its sockets get); `check`
 // answers the daemon's `vbcdx-sidecar check`.
 // `runs`: a binary name whose calls really execute (output captured); every other command is faked.
-function host({ uid = 0, active = "active", npm, gid = process.getgid(), check = () => ({}), runtimeDir = "/run/user/1000", runs = null, accounts = {} } = {}) {
+function host({ uid = 0, active = "active", npm, gid = process.getgid(), check = () => ({}), runtimeDir = "/run/user/1000", runs = null, accounts = {}, env = {} } = {}) {
   const root = tempDir("vbcdx-host-");
   const home = uid === 0 ? "/root" : "/home/u";
   // Users and groups as shadow-utils keeps them (helpers/fake-accounts.js): no stub weaker than the host.
@@ -63,7 +63,9 @@ function host({ uid = 0, active = "active", npm, gid = process.getgid(), check =
     if (cmd === "npm" && npm) return npm(args);
     return {};
   } });
-  return { acct, sys, root, unit, deps: { sys, trustedKeys: [KEY.pub], platformId: "linux-x64-gnu",
+  // `env`: the caller's environment as `config service` sees it (empty by default, so a
+  // VBCDX_SIDECAR in the test runner's own environment never decides a case).
+  return { acct, sys, root, unit, deps: { sys, env, trustedKeys: [KEY.pub], platformId: "linux-x64-gnu",
     host: { uid, home, runtimeDir: uid === 0 ? null : runtimeDir } } };
 }
 const run = (argv, h) => runService(parseServiceArgs(argv), h.deps);
@@ -163,6 +165,51 @@ test("remove takes out what install wrote, keeps an edited file, and leaves stat
   assert.throws(() => run(["remove", "service", "sidecar"], h), (e) => e.code === 2);
 });
 
+test("remove takes the empty instance config directory with it, and never a directory it did not empty", () => {
+  const h = host();
+  install(h, release());
+  // A dry run says what will happen and removes nothing.
+  const dry = run(["remove", "service", "sidecar", "--dry-run"], h).report;
+  assert.ok(dry.actions.includes("delete /etc/vbcdx/default (empty)"), dry.actions.join("|"));
+  assert.ok(existsSync(at(h, "/etc/vbcdx/default/sidecar.toml")), "a dry run removes nothing");
+  const plain = run(["remove", "service", "sidecar"], h).report;
+  assert.ok(plain.actions.includes("delete /etc/vbcdx/default (empty)"), plain.actions.join("|"));
+  assert.ok(!existsSync(at(h, "/etc/vbcdx/default")), "the emptied config directory goes");
+  // The parent is shared by every instance and stays.
+  assert.ok(existsSync(at(h, "/etc/vbcdx")));
+
+  // A file of the user's keeps the directory, and the removal says so instead of deleting it.
+  const kept = host();
+  install(kept, release());
+  writeFileSync(at(kept, "/etc/vbcdx/default/notes.txt"), "mine\n");
+  const r = run(["remove", "service", "sidecar", "--wipe"], kept).report;
+  assert.ok(r.actions.includes("keep /etc/vbcdx/default (it holds files this remove did not write)"), r.actions.join("|"));
+  assert.ok(!r.actions.includes("delete /etc/vbcdx/default (empty)"));
+  assert.deepEqual(readdirSync(at(kept, "/etc/vbcdx/default")), ["notes.txt"]);
+
+  // The instance directory swapped for a symlink is never followed: the remove is refused before
+  // a step, and the directory it points at keeps every file.
+  const linked = host();
+  install(linked, release());
+  const elsewhere = at(linked, "/root/elsewhere");
+  mkdirSync(elsewhere, { recursive: true });
+  writeFileSync(join(elsewhere, "keep.txt"), "not yours\n");
+  rmSync(at(linked, "/etc/vbcdx/default"), { recursive: true, force: true });
+  symlinkSync(elsewhere, at(linked, "/etc/vbcdx/default"));
+  assert.throws(() => run(["remove", "service", "sidecar", "--wipe"], linked), /Refusing to traverse a symlink path component/);
+  assert.deepEqual(readdirSync(elsewhere), ["keep.txt"]);
+  assert.ok(existsSync(at(linked, "/etc/vbcdx/default")), "the symlink itself stays");
+
+  // A config directory an operator already removed by hand: there is nothing to take back, and
+  // the remove still completes and says nothing about it.
+  const gone = host();
+  install(gone, release());
+  rmSync(at(gone, "/etc/vbcdx/default"), { recursive: true, force: true });
+  const g = run(["remove", "service", "sidecar"], gone).report;
+  assert.ok(!g.actions.some((a) => a.includes("/etc/vbcdx/default")), g.actions.join("|"));
+  assert.ok(existsSync(at(gone, "/etc/vbcdx")), "the shared parent stays");
+});
+
 test("remove --wipe deletes the recorded state dir; a second instance keeps the shared binaries", () => {
   const h = host();
   const rel = release();
@@ -195,6 +242,19 @@ async function sockets(h, paths, mode) {
   return () => Promise.all(servers.map((s) => new Promise((ok) => s.close(ok))));
 }
 const SYSTEM_SOCKETS = ["/run/vbcdx/default.sock", "/run/vbcdx/default.admin.sock"];
+
+test("the daemon's refusal of the config is shown only through safeLine: a secret word, a long run and a JSON pair", () => {
+  const long = "Z9".repeat(20);
+  const hostile = `vbcdx-sidecar: password=CANARYPW ${long} {"token":"CANARYJSON"}`;
+  const h = host({ check: () => ({ status: 1, stdout: "", stderr: `${hostile}\n` }) });
+  assert.throws(() => install(h, release()), (e) => {
+    const text = [e.message, ...(e.details?.lines || [])].join("\n");
+    assert.ok(!text.includes("CANARY") && !text.includes(long), text);
+    assert.ok(text.includes("password=[redacted]") && text.includes('"token":"[redacted]"'), text);
+    return true;
+  });
+  assert.ok(!existsSync(at(h, "/etc/vbcdx/default/sidecar.toml")), "nothing was written");
+});
 
 test("doctor exits 0 on a healthy install, with both sockets 0660 group vbcdx", async () => {
   const h = host();
@@ -485,6 +545,105 @@ test("an older sidecar without `dispatch messages`: refused (exit 5) naming the 
     runService(parseServiceArgs(["config", "service", "dispatch", "messages", "list", "ws_1"]), up.deps);
     assert.deepEqual(up.sys.calls.at(-1).slice(1), ["dispatch", "messages", "list", "ws_1"], v);
   }
+});
+
+// vbcdx-svc's own default endpoint is the system socket, `vbcdx+unix:///run/vbcdx/<i>.sock`,
+// so `config service` names the socket of the record it chose in the child's environment. A
+// user-scope install listens under XDG_RUNTIME_DIR: without this, its own commands looked for
+// the system socket, or reached the system sidecar when the host has one.
+test("config service on a user-scope record names that record's socket, read back from its installed config", () => {
+  const h = host({ uid: 1000 });
+  install(h, release());
+  run(["config", "service", "sidecar", "users", "list"], h);
+  assert.deepEqual(h.sys.calls.at(-1), [at(h, "/home/u/.vbcdx/lib/sidecar/0.1.0/vbcdx-svc"), "sidecar", "users", "list"],
+    "the caller's argv is unchanged: the endpoint travels in the environment");
+  assert.deepEqual(h.sys.opts.at(-1).env, { VBCDX_SIDECAR: "vbcdx+unix:///run/user/1000/vbcdx/default.sock" },
+    "and the admin socket is the name vbcdx-svc derives beside it, so it needs no variable of its own");
+});
+
+test("config service on a system record names the system socket, for any instance", () => {
+  for (const [instance, sock] of [[null, "/run/vbcdx/default.sock"], ["two", "/run/vbcdx/two.sock"]]) {
+    const h = host();
+    install(h, release(), instance ? ["--instance", instance] : []);
+    run(["config", "service", "sidecar", ...(instance ? ["--instance", instance] : []), "users", "list"], h);
+    assert.deepEqual(h.sys.opts.at(-1).env, { VBCDX_SIDECAR: `vbcdx+unix://${sock}` }, String(instance));
+  }
+});
+
+test("config service: a --sidecar the caller passes, or its own VBCDX_SIDECAR, wins and nothing is added", () => {
+  const mine = "vbcdx+unix:///tmp/mine.sock";
+  const h = host({ uid: 1000 });
+  install(h, release());
+  run(["config", "service", "sidecar", "users", "list", "--sidecar", mine], h);
+  assert.equal(h.sys.opts.at(-1).env, undefined, "the caller's --sidecar is on its own line");
+  assert.ok(h.sys.calls.at(-1).join(" ").endsWith(`--sidecar ${mine}`), "and it reaches vbcdx-svc as typed");
+  const e = host({ uid: 1000, env: { VBCDX_SIDECAR: mine } });
+  install(e, release());
+  run(["config", "service", "sidecar", "users", "list"], e);
+  assert.equal(e.sys.opts.at(-1).env, undefined, "the caller's VBCDX_SIDECAR is already in the child's environment");
+});
+
+test("config service: an admin socket outside the derived name is named too, and the caller's own still wins", () => {
+  const h = host({ uid: 1000 });
+  install(h, release(), ["--listen", "unix:/run/user/1000/vbcdx/mine.sock"]);
+  run(["config", "service", "sidecar", "users", "list"], h);
+  assert.deepEqual(h.sys.opts.at(-1).env, {
+    VBCDX_SIDECAR: "vbcdx+unix:///run/user/1000/vbcdx/mine.sock",
+    VBCDX_ADMIN_SOCKET: "/run/user/1000/vbcdx/default.admin.sock",
+  }, "install's admin socket is not `mine.admin.sock`, so vbcdx-svc has to be told");
+  run(["config", "service", "sidecar", "users", "list", "--admin-socket", "/tmp/there.sock"], h);
+  assert.deepEqual(h.sys.opts.at(-1).env, { VBCDX_SIDECAR: "vbcdx+unix:///run/user/1000/vbcdx/mine.sock" },
+    "the caller's own --admin-socket wins");
+});
+
+// The record's admin socket must never override a main endpoint the caller chose: vbcdx-svc
+// resolves the admin socket as --admin-socket, else VBCDX_ADMIN_SOCKET, else beside the main
+// one, so injecting it beside a main socket the caller named would send admin ops (the password
+// and the session) to the record's instance instead. Each half is decided separately, and the
+// admin half follows the main half; naming only the admin socket still gets the record's main
+// socket, which is the reason the injection exists.
+test("config service: the caller's endpoint wins for both halves, and naming only the admin socket still gets the record's main socket", () => {
+  const mine = "/run/user/1000/vbcdx/mine.sock";
+  const record = { VBCDX_SIDECAR: `vbcdx+unix://${mine}`, VBCDX_ADMIN_SOCKET: "/run/user/1000/vbcdx/default.admin.sock" };
+  const mainOnly = { VBCDX_SIDECAR: `vbcdx+unix://${mine}` };
+  const other = "vbcdx+unix:///tmp/other.sock";
+  for (const [row, env, extra, want] of [
+    ["nothing set: the record's socket and its admin socket", {}, [], record],
+    ["--sidecar <main>", {}, ["--sidecar", other], undefined],
+    ["--sidecar=<main>", {}, [`--sidecar=${other}`], undefined],
+    ["VBCDX_SIDECAR=<main>", { VBCDX_SIDECAR: other }, [], undefined],
+    ["naming only --admin-socket keeps the record's main socket", {}, ["--admin-socket", "/tmp/there.sock"], mainOnly],
+    ["VBCDX_ADMIN_SOCKET only: the caller's own value is left alone, the record's main socket still added", { VBCDX_ADMIN_SOCKET: "/tmp/there.sock" }, [], mainOnly],
+    ["--admin-socket=<admin>", {}, ["--admin-socket=/tmp/there.sock"], mainOnly],
+    ["VBCDX_SIDECAR set to the empty string is unset, so both are the record's", { VBCDX_SIDECAR: "" }, [], record],
+  ]) {
+    const h = host({ uid: 1000, env });
+    install(h, release(), ["--listen", `unix:${mine}`]);
+    run(["config", "service", "sidecar", "users", "list", ...extra], h);
+    assert.deepEqual(h.sys.opts.at(-1).env, want, row);
+  }
+});
+
+// `--` ends the caller's own options: `instanceFrom` stops there (src/service/index.js:297-303),
+// so an argument after it is the child's, and a flag-shaped one must not decide the endpoint.
+test("config service: after `--`, an endpoint-looking argument belongs to the child and decides nothing", () => {
+  const h = host({ uid: 1000 });
+  install(h, release(), ["--listen", "unix:/run/user/1000/vbcdx/mine.sock"]);
+  run(["config", "service", "sidecar", "install", "--",
+    "--listen", "unix:/tmp/x.sock", "--sidecar", "vbcdx+unix:///tmp/other.sock"], h);
+  assert.deepEqual(h.sys.opts.at(-1).env, {
+    VBCDX_SIDECAR: "vbcdx+unix:///run/user/1000/vbcdx/mine.sock",
+    VBCDX_ADMIN_SOCKET: "/run/user/1000/vbcdx/default.admin.sock",
+  }, "the record's endpoints are still named: the child's arguments are not the caller's");
+});
+
+test("config service: an installed config edited since install names no socket (doctor already fails that record)", () => {
+  const h = host({ uid: 1000 });
+  install(h, release());
+  const conf = at(h, "/home/u/.vbcdx/services/default/sidecar.toml");
+  writeFileSync(conf, readFileSync(conf, "utf8").replace("state_dir", "state_dir_renamed"));
+  run(["config", "service", "sidecar", "users", "list"], h);
+  assert.equal(h.sys.opts.at(-1).env, undefined, "no socket is guessed from a file install did not write");
 });
 
 test("config service control-plane is refused, naming what config service takes", () => {
@@ -1474,6 +1633,11 @@ test("the daemon's line is made safe where it is read: no escapes, controls or b
   assert.match(out, /token=\[redacted\]/);
   assert.match(out, /Bearer \[redacted\]/);
   assert.match(out, /postgres:\/\/u:\[redacted\]@db\/x/);
+  // A JSON pair is the same secret in another shape: the name stays, the value goes; a name
+  // that is not secret-shaped is left alone.
+  assert.equal(safeLine('{"token":"abc123","ok":true}'), '{"token":"[redacted]","ok":true}');
+  assert.equal(safeLine(`{"access_token":"${"Z9".repeat(20)}"}`), '{"access_token":"[redacted]"}');
+  assert.equal(safeLine('{"status":"ok","count":2}'), '{"status":"ok","count":2}');
   assert.ok(out.includes("/var/lib/vbcdx/default/tunnel/client-certificate"), "a long path is kept");
   assert.ok(out.length <= LINE_MAX && out.endsWith("…"), `capped at ${LINE_MAX}`);
   // Through the journal: lastDaemonLine returns the safe line.

@@ -10,6 +10,12 @@ import { SERVICES } from "./artifact.js";
 import { compareVersions } from "./areas.js";
 
 export const INSTANCE_RE = /^[a-z0-9][a-z0-9-]{0,31}$/;
+/**
+ * The instance a command without `--instance` installs. It is the only instance name the human
+ * form may print: any other one was typed by the caller, and the installer never repeats a typed
+ * value. The value itself still drives every path, the record and the unit.
+ */
+export const DEFAULT_INSTANCE = "default";
 // Each service's own system user (and group), roots and config file. A control plane co-hosted
 // with a sidecar (rule 2) shares no user, socket, config or state with it. The control plane's
 // follow vbcdx-core's reference unit (crates/vbcdx-control/systemd/vbcdx-control@.service) and
@@ -256,15 +262,19 @@ export function layout({ service, instance, version, scope, home, runtimeDir = n
 export const PUBLIC_RECORD = "install.json";
 
 /**
- * A system sidecar's public record: the installed vbcdx-svc's path and sha256, in the instance's
- * config directory (0750 root:vbcdx), written 0640 root:vbcdx. The install record itself is in
- * root's home, which no one else can read; this is what lets a non-root member of group vbcdx run
- * `vbcdx config service …` against the system sidecar (its sockets are 0660 group vbcdx), with
- * the same hash check root gets. It names nothing secret.
+ * A system sidecar's public record: the installed vbcdx-svc's path and sha256, the relay's when
+ * the release carries one, and the main socket, in the instance's config directory (0750
+ * root:vbcdx), written 0640 root:vbcdx. The install record itself is in root's home, which no one
+ * else can read; this is what lets a non-root member of group vbcdx run `vbcdx config service …`
+ * and `vbcdx install mcp` against the system sidecar (its sockets are 0660 group vbcdx), with the
+ * same hash check root gets. It names nothing secret: the socket path and an org-level harness
+ * entry are not keys.
  */
-export function publicRecordText({ instance, version, svc }) {
+export function publicRecordText({ instance, version, svc, relay = null, socket }) {
   return `${JSON.stringify({ schema: 1, service: "sidecar", instance, version,
-    vbcdx_svc: { path: svc.to, sha256: svc.sha256 } }, null, 2)}\n`;
+    vbcdx_svc: { path: svc.to, sha256: svc.sha256 },
+    ...(relay ? { vbcdx_mcp_relay: { path: relay.to, sha256: relay.sha256 } } : {}),
+    socket }, null, 2)}\n`;
 }
 
 // The control plane's plan: its admin socket, state and optional tunnel listener (CONTROL schema keys only).
@@ -287,7 +297,7 @@ function controlPlan({ instance, release, serviceManager, listen, start, host, P
     unit = { manager: "systemd", name: L.unitName, path: L.unitPath, mode: "0644", sha256: digest(text), text };
   }
   return {
-    service: "control-plane", instance, scope: "system", version: release.version, package: release.package,
+    service: "control-plane", instance, instance_typed: instance !== DEFAULT_INSTANCE, scope: "system", version: release.version, package: release.package,
     platform: release.platform, signature: release.signature,
     user: { name: P.user, system: true, shell: "/usr/sbin/nologin" },
     dirs: L.dirs, binaries, symlink: { path: L.current, target: release.version }, files, unit,
@@ -336,6 +346,9 @@ export function buildPlan({ service, instance, release, serviceManager, listen, 
     throw conflictError("A standalone sidecar serves loopback only: --listen on a network address needs an enrolled intent, which this version can't set up.");
   }
   const listenText = listen ? listen.text : `unix:${L.socket}`;
+  // The socket a harness's relay dials: the unix listener the daemon serves when --listen names
+  // one, else the instance's default main socket. A TCP listen is in addition to it, never instead.
+  const mainSocket = listen && listen.kind === "unix" ? listen.path : L.socket;
 
   // Only keys of the daemon's sidecar schema (the instance is the file's directory). A TCP
   // listen is in addition to the unix socket, which the CLI and admin commands use.
@@ -364,7 +377,8 @@ export function buildPlan({ service, instance, release, serviceManager, listen, 
   // After the config, so files[0] stays the config everywhere a record is read.
   if (scope === "system") {
     const svc = binaries.find((b) => b.name === "vbcdx-svc");
-    const text = publicRecordText({ instance, version: release.version, svc });
+    const relay = binaries.find((b) => b.name === "vbcdx-mcp-relay") || null;
+    const text = publicRecordText({ instance, version: release.version, svc, relay, socket: mainSocket });
     files.push({ path: L.publicRecord, mode: "0640", owner: "root", group: "vbcdx", sha256: digest(text), text });
   }
 
@@ -375,7 +389,7 @@ export function buildPlan({ service, instance, release, serviceManager, listen, 
       mode: "0644", sha256: digest(text), text };
   }
   return {
-    service, instance, scope, version: release.version, package: release.package, platform: release.platform,
+    service, instance, instance_typed: instance !== DEFAULT_INSTANCE, scope, version: release.version, package: release.package, platform: release.platform,
     signature: release.signature,
     user: scope === "system" ? { name: "vbcdx", system: true, shell: "/usr/sbin/nologin" } : null,
     dirs: L.dirs, binaries, symlink: { path: L.current, target: release.version }, files, unit,
@@ -511,7 +525,7 @@ function dispatchPlan({ instance, release, serviceManager, listen, start, host, 
   const [lh, lp] = [HOSTPORT.exec(d.linkListen)[1], HOSTPORT.exec(d.linkListen)[2]];
   const dialHost = ["0.0.0.0", "[::]"].includes(lh) ? "<this host's address>" : lh;
   return {
-    service: "dispatch-server", instance, scope: "system", version: release.version, package: release.package,
+    service: "dispatch-server", instance, instance_typed: instance !== DEFAULT_INSTANCE, scope: "system", version: release.version, package: release.package,
     platform: release.platform, signature: release.signature,
     user: { name: P.user, system: true, shell: "/usr/sbin/nologin" },
     dirs: L.dirs, binaries, symlink: { path: L.current, target: release.version }, files, unit,
@@ -519,7 +533,10 @@ function dispatchPlan({ instance, release, serviceManager, listen, start, host, 
     listen: web.text, start: Boolean(start && unit),
     link: { ...link, listen: d.linkListen, control_url: d.controlUrl,
       // Dispatch serves the link under /vbcdx/v1 (its LinkPrefix); vbcdx-control forwards to <url>/<tail>.
-      services_add: `vbcdx-control services add dispatch --url https://${dialHost}:${lp}/vbcdx/v1 --csr ${link.csr} --cert-out dispatch.crt` },
+      // The manifest is a flag `services add` requires and this installer does not write: the command
+      // names it, and the report says where the file comes from (docs/manifests/, shipped in this package).
+      services_add: `vbcdx-control services add dispatch --url https://${dialHost}:${lp}/vbcdx/v1 --csr ${link.csr} --cert-out dispatch.crt --manifest <the dispatch manifest>`,
+      manifest: "docs/manifests/dispatch.json", doc: "docs/dispatch-server.md" },
     csr: [exec, "link", "csr", "--key-out", link.key, "--csr-out", link.csr],
     check: [exec, "check", "--env-file", L.config],
     run: unit ? null : `${exec} serve, as ${P.user}, with ${L.config}'s settings in its environment`,
@@ -668,7 +685,7 @@ function keyholePlan({ instance, release, serviceManager, listen, start, host, P
     unit = { manager: "systemd", name: L.unitName, path: L.unitPath, mode: "0644", sha256: digest(text), text };
   }
   return {
-    service: "keyhole-server", instance, scope: "system", version: release.version, package: release.package,
+    service: "keyhole-server", instance, instance_typed: instance !== DEFAULT_INSTANCE, scope: "system", version: release.version, package: release.package,
     platform: release.platform, signature: release.signature,
     user: { name: P.user, system: true, shell: "/usr/sbin/nologin" },
     dirs: L.dirs, binaries, symlink: { path: L.current, target: release.version }, files, unit,
@@ -676,8 +693,10 @@ function keyholePlan({ instance, release, serviceManager, listen, start, host, P
     listen: web.text, start: Boolean(start && unit),
     link: { key: link.key, csr: link.csr, cert: link.cert, listen: k.linkListen, control_url: k.controlUrl, control_ca: caPath,
       // Keyhole serves the forwarded routes at its root (POST /orgs/{org}/resolve); vbcdx-control
-      // forwards to <url>/<tail>, so the URL has no path.
-      services_add: `vbcdx-control services add keyhole --url https://${k.linkListen} --csr ${link.csr} --cert-out keyhole.crt` },
+      // forwards to <url>/<tail>, so the URL has no path. The resolver grant is the operator's, not
+      // part of the manifest, and the control plane refuses this manifest without it.
+      services_add: `vbcdx-control services add keyhole --url https://${k.linkListen} --csr ${link.csr} --cert-out keyhole.crt --manifest <the keyhole manifest> --capability resolver`,
+      manifest: "docs/manifests/keyhole.json", doc: "docs/keyhole-server.md" },
     // `db`: Keyhole's SQLite file (DATA_DIR/keyhole.db). With it, or the link key, present the
     // instance has run, so a missing KEK is never replaced (apply.js serverLink).
     kek: { path: link.kek, db: join(L.state, "keyhole.db"), argv: [exec, "kek", "generate", "--out", link.kek] },

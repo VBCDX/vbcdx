@@ -236,15 +236,17 @@ test("the CLI: a dry run writes nothing, and the shipped key list refuses a rele
   assert.deepEqual(readdirSync(home), []);
 });
 
-test("the shipped key list is exactly the two overlapping DEV release keys, written out here independently", () => {
-  // DEV key 1 (93226C4C92D7E33C) and DEV key 3 (17624991E82371C7). Changing the pinned keys means
+test("the shipped key list is exactly the two overlapping DEV release keys plus the release key, written out here independently", () => {
+  // DEV key 1 (93226C4C92D7E33C), DEV key 3 (17624991E82371C7) and the release key
+  // (3A506565FD095628). Changing the pinned keys means
   // changing this test too, in a reviewed PR.
   assert.deepEqual([...RELEASE_KEYS], [
     "RWQ849eSTGwikxhwcRqPpuACfXMuTCJ4CJzvVDdC5atdTp0ZoeC23oTN",
     "RWTHcSPokUliF6d2l3YdaFadHPLP85gvPsaLDo+66LQ5AleMffYib9Iq",
+    "RWQoVgn9ZWVQOvHTpkKpGBtb4ouElnaNcwyz2SWoc+63x75tSH07gvqK",
   ]);
   assert.deepEqual(RELEASE_KEYS.map((k) => Buffer.from(parsePublicKey(k).keyId).reverse().toString("hex").toUpperCase()),
-    ["93226C4C92D7E33C", "17624991E82371C7"]);
+    ["93226C4C92D7E33C", "17624991E82371C7", "3A506565FD095628"]);
   // DEV key 2 was never usable: a release signed by it must not install.
   assert.ok(!RELEASE_KEYS.includes("RWTRx9Wd7yxcfeYfPikn1jO6pPQ+XBHIxCojjR2a/D9M5c0eZtCy6efv"), "DEV key 2 is not trusted");
 });

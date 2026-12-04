@@ -12,4 +12,8 @@ export const RELEASE_KEYS = Object.freeze([
   // services switch. (DEV key 2, 7D5C2CEF9DD5C7D1, was never usable and never signed anything,
   // so it is no longer trusted.) Before any public npmjs release a fresh release key replaces both.
   "RWTHcSPokUliF6d2l3YdaFadHPLP85gvPsaLDo+66LQ5AleMffYib9Iq",
+  // The release key (key id 3A506565FD095628): held offline by the release operator;
+  // the real releases are signed with it. The two DEV keys above stay until the services sign with it,
+  // then a reviewed PR removes them before the first non-rc public release.
+  "RWQoVgn9ZWVQOvHTpkKpGBtb4ouElnaNcwyz2SWoc+63x75tSH07gvqK",
 ]);

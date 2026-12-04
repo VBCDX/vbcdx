@@ -48,7 +48,8 @@ function host() {
   const root = tempDir("vbcdx-host-");
   const acct = fakeAccounts({ gid: process.getgid() });
   const sys = fakeSystem(root, { uid: 0, answer: (cmd, args) => acct.answer(cmd, args) || (cmd === "systemctl" && args.includes("is-active") ? { stdout: "active\n" } : {}) });
-  return { root, sys, deps: { sys, trustedKeys: [KEY.pub], platformId: "linux-x64-gnu", host: { uid: 0, home: "/root", runtimeDir: null } } };
+  // `env: {}`: the caller's environment, so a VBCDX_SIDECAR in the test runner's own never decides a case.
+  return { root, sys, deps: { sys, env: {}, trustedKeys: [KEY.pub], platformId: "linux-x64-gnu", host: { uid: 0, home: "/root", runtimeDir: null } } };
 }
 function as(h, uid, { rootUid } = {}) {
   const sys = { ...h.sys, uid, ...(rootUid === undefined ? {} : { rootUid }) };
@@ -58,9 +59,9 @@ const run = (argv, h) => runService(parseServiceArgs(argv), h.deps);
 const at = (h, p) => join(h.root, p);
 const WHOAMI = ["config", "service", "sidecar", "auth", "whoami"];
 const ranSvc = (h) => h.sys.calls.some((c) => c[0].endsWith("/vbcdx-svc"));
-const systemInstall = (version = "0.1.0") => {
+const systemInstall = (version = "0.1.0", extra = []) => {
   const h = host();
-  run(["install", "service", "sidecar", "--from", release(version)], h);
+  run(["install", "service", "sidecar", "--from", release(version), ...extra], h);
   return h;
 };
 const recordOf = (h, home = "/root") => JSON.parse(readFileSync(at(h, `${home}/.vbcdx/manifests/installation.json`), "utf8"));
@@ -72,6 +73,7 @@ test("a system install writes the public record: 0640, beside the config, naming
   assert.deepEqual(JSON.parse(readFileSync(at(h, PUB), "utf8")), {
     schema: 1, service: "sidecar", instance: "default", version: "0.1.0",
     vbcdx_svc: { path: SYS_SVC(), sha256: sha(body("vbcdx-svc", "0.1.0")) },
+    socket: "/run/vbcdx/default.sock",
   });
   const rec = recordOf(h).services["sidecar:default"];
   assert.equal(rec.files.length, 2);
@@ -123,10 +125,29 @@ test("a non-root caller with no sidecar of its own runs the system vbcdx-svc, af
   run(WHOAMI, u);
   assert.deepEqual(u.sys.calls.at(-1), [at(h, SYS_SVC()), "sidecar", "auth", "whoami"]);
   assert.equal(u.sys.opts.at(-1).inherit, true);
+  // The public record has no config of its own (root's is root's) and `config service` names no
+  // endpoint: the child's own default is /run/vbcdx/<instance>.sock, which is the socket a
+  // default system install listens on. (A custom listen is the test below.) The record does name
+  // the socket, but for `install mcp`, which has to write the relay's --socket.
+  assert.equal(u.sys.opts.at(-1).env, undefined);
   writeFileSync(at(h, SYS_SVC()), "#!/bin/sh\necho swapped\n");
   const n = u.sys.calls.length;
   assert.throws(() => run(WHOAMI, u), (e) => e.code === 5 && /does not match/.test(e.message));
   assert.equal(u.sys.calls.length, n, "a swapped binary never runs");
+});
+
+// `config service` names no endpoint for a non-root caller, even now that the public record holds
+// the socket: VBCDX_SIDECAR outranks the child's profile, and this command's contract is unchanged
+// here. `install mcp` reads the recorded socket directly (it is the value the install planned).
+test("a system install on a non-default --listen names no endpoint for a non-root caller", () => {
+  const h = systemInstall("0.1.0", ["--listen", "unix:/run/vbcdx/other.sock"]);
+  assert.match(readFileSync(at(h, "/etc/vbcdx/default/sidecar.toml"), "utf8"),
+    /listen = "vbcdx\+unix:\/\/\/run\/vbcdx\/other\.sock"/, "the install really listens elsewhere");
+  const u = as(h, 1000);
+  run(WHOAMI, u);
+  assert.deepEqual(u.sys.calls.at(-1), [at(h, SYS_SVC()), "sidecar", "auth", "whoami"]);
+  assert.equal(u.sys.opts.at(-1).env, undefined,
+    "no endpoint is named: /run/vbcdx/default.sock is not the socket this install made");
 });
 
 test("--instance picks the system instance's own public record", () => {

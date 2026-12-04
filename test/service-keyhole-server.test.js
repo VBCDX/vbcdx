@@ -115,9 +115,12 @@ test("the plan: its own user and dirs, the env file (no secret) and the control 
   assert.deepEqual(p.check, [EXEC, "--env-file", ENV, "check"]);
   assert.deepEqual(p.csr, [EXEC, "service", "csr", "--key-out", `${STATE}/link.key`, "--csr-out", `${STATE}/link.csr`]);
   assert.deepEqual(p.kek, { path: `${STATE}/kek`, db: `${STATE}/keyhole.db`, argv: [EXEC, "kek", "generate", "--out", `${STATE}/kek`] });
-  // Keyhole serves the forwarded routes at its root: no path in the URL.
+  // Keyhole serves the forwarded routes at its root: no path in the URL. The manifest flag and the
+  // operator's resolver grant are both required, and today's hint named neither.
   assert.equal(p.link.services_add,
-    `vbcdx-control services add keyhole --url https://127.0.0.1:8444 --csr ${STATE}/link.csr --cert-out keyhole.crt`);
+    `vbcdx-control services add keyhole --url https://127.0.0.1:8444 --csr ${STATE}/link.csr --cert-out keyhole.crt --manifest <the keyhole manifest> --capability resolver`);
+  assert.equal(p.link.manifest, "docs/manifests/keyhole.json");
+  assert.equal(p.link.doc, "docs/keyhole-server.md");
   const named = plan(host(), release(), [...cpMode(), "--listen", "127.0.0.1:9090", "--public-url", "https://keyhole.example"]);
   assert.ok(named.files[0].text.includes("LISTEN_ADDR=127.0.0.1:9090\nPUBLIC_URL=https://keyhole.example\n"));
 });
@@ -257,7 +260,7 @@ test("first install: the KEK, then the key and CSR, made as vbcdx-keyhole; nothi
   assert.equal(r.report.started, false);
   assert.equal(r.report.link.cert, null);
   assert.equal(r.report.link.control_ca, CA_PATH);
-  assert.match(r.report.link.next, /vbcdx-control services add keyhole --url https:\/\/127\.0\.0\.1:8444 .*--service-cert keyhole\.crt/);
+  assert.match(r.report.link.next, /vbcdx-control services add keyhole --url https:\/\/127\.0\.0\.1:8444 .*--manifest <the keyhole manifest> --capability resolver \(this package ships that manifest at docs\/manifests\/keyhole\.json; docs\/keyhole-server\.md .*--service-cert keyhole\.crt/);
   assert.equal(statSync(at(h, `${STATE}/link.key`)).mode & 0o777, 0o600);
   assert.equal(statSync(at(h, `${STATE}/kek`)).mode & 0o777, 0o600);
   assert.equal(readFileSync(at(h, CA_PATH), "utf8"), CA);
@@ -445,6 +448,26 @@ test("--link-listen already bound is refused before anything is written; the ins
   install(h, release());
   held = listening("127.0.0.1:8444", "127.0.0.1:8080")();
   assert.equal(rerun(h, release(), ["--service-cert", certFile()]).code, 0);
+});
+
+// The daemon's own line is the check's message, from stdout on success or stderr on failure; it
+// reaches the doctor only through safeLine (a secret word, a 40-char run and a JSON pair).
+test("doctor shows the daemon's own check line only through safeLine", () => {
+  const long = "Z9".repeat(20);
+  const hostile = `keyhole: password=CANARYPW ${long} {"token":"CANARYJSON"}`;
+  const h = host({ check: () => ({ stdout: `${hostile}\n` }) });
+  install(h, release());
+  const c = run(["doctor", "--service", "keyhole-server"], h).report.checks.find((x) => x.check === "keyhole check");
+  assert.equal(c.ok, true);
+  assert.ok(!c.detail.includes("CANARY") && !c.detail.includes(long), c.detail);
+  assert.ok(c.detail.includes("password=[redacted]") && c.detail.includes('"token":"[redacted]"'), c.detail);
+  // A failure's stderr is the same line, shown the same way.
+  const bad = host({ check: () => ({ status: 5, stderr: `${hostile}\n` }) });
+  install(bad, release());
+  const f = run(["doctor", "--service", "keyhole-server"], bad).report.checks.find((x) => x.check === "keyhole check");
+  assert.equal(f.ok, false);
+  assert.ok(!f.detail.includes("CANARY") && !f.detail.includes(long), f.detail);
+  assert.ok(f.detail.includes("password=[redacted]"), f.detail);
 });
 
 test("doctor: the key, the KEK, the certificate and keyhole check, as the unit's user", () => {

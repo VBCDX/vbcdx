@@ -25,7 +25,11 @@ export const SEMVER = new RegExp(
   `^(?:0|[1-9]\\d*)\\.(?:0|[1-9]\\d*)\\.(?:0|[1-9]\\d*)(?:-${ID}(?:\\.${ID})*)?(?:\\+[0-9A-Za-z-]+(?:\\.[0-9A-Za-z-]+)*)?$`);
 
 export const SERVICES = Object.freeze({
-  sidecar: { package: "@vbcdx/sidecar", binaries: ["vbcdx-sidecar", "vbcdx-svc"], daemon: "vbcdx-sidecar" },
+  // The relay is the stdio MCP server a harness starts (`install mcp`): it ships in the same
+  // signed release as the daemon, so it is verified and recorded exactly as they are. A
+  // release signed before it existed has no checksum for it and still installs as a service;
+  // the entry that would name it is refused (src/install/commands.js, installMcp).
+  sidecar: { package: "@vbcdx/sidecar", binaries: ["vbcdx-sidecar", "vbcdx-svc"], relay: "vbcdx-mcp-relay", daemon: "vbcdx-sidecar" },
   // The control plane's auth and registry daemon. It ships in the same signed
   // release tree as the sidecar, so it is verified exactly as the sidecar is.
   "control-plane": { package: "@vbcdx/sidecar", binaries: ["vbcdx-control"], daemon: "vbcdx-control" },
@@ -99,10 +103,14 @@ export function verifyRelease({ root, service, platformId, version = null, trust
 
   const pkgDir = `${svc.package}-${platformId}`;
   const roots = binRoots || [root, join(root, "node_modules")];
-  const binaries = svc.binaries.map((name) => {
+  const names = [...svc.binaries, ...(svc.relay ? [svc.relay] : [])];
+  const binaries = names.map((name) => {
     const key = `${pkgDir}/bin/${name}`;
     const want = sums.files[key];
     if (typeof want !== "string" || !/^[0-9a-f]{64}$/.test(want)) {
+      // A signed release from before the relay existed carries no relay; it is a valid
+      // service release, and a harness entry that would name the relay is refused later.
+      if (name === svc.relay) return null;
       throw conflictError(`The release has no checksum for ${key}: this platform (${platformId}) may not be built.`);
     }
     const path = roots.map((r) => join(r, key)).find((p) => {
@@ -122,6 +130,6 @@ export function verifyRelease({ root, service, platformId, version = null, trust
     // Not enumerable: it travels with the release but never into --json output.
     Object.defineProperty(binary, "bytes", { value: bytes, enumerable: false });
     return binary;
-  });
+  }).filter(Boolean);
   return { package: sums.package, version: sums.version, platform: platformId, signature, binaries };
 }

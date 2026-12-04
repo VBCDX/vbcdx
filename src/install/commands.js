@@ -1,4 +1,4 @@
-// The `vbcdx` commands: install agent|skill|tool, list, remove, doctor.
+// The `vbcdx` commands: install agent|skill|tool|mcp, list, remove, doctor.
 //
 // Everything is recorded in the existing install manifest
 // (<BASE_DIR>/manifests/installation.json), next to the definitions `init` writes:
@@ -7,6 +7,9 @@
 //                         by the digest of its value (src/install/config-entry.js)
 //   tools[<harness>:<scope>:<server>]  what `install tool` registered, which
 //                         `install agent` binds roles to and `doctor` checks
+//   mcp[<harness>:<scope>:<server>]    the sidecar's relay entry (`install mcp`): the
+//                         installed relay it names and the socket it dials, so an upgrade
+//                         that moves the relay is re-rendered and doctor can fail on it
 // The same ownership rules hold for all three: a re-run is a no-op, content edited
 // since the installer wrote it is a conflict unless --force, and remove deletes only
 // what the manifest records and still matches.
@@ -23,13 +26,17 @@ import { executePlan } from "../executor.js";
 import { resolveHarnessDir, resolveHermesProfileDir } from "../renderers/index.js";
 import { allDocuments } from "../skills/catalogue.js";
 import { legacyCredentialLeftovers, LEFTOVER_ADVICE } from "./legacy-credentials.js";
-import { mcpTarget, renderMcpEntry, skillTarget } from "./harness-targets.js";
+import { mcpTarget, renderMcpEntry, relayLaunch, skillTarget } from "./harness-targets.js";
+import { ORG_RE } from "./args.js";
+import { realSystem } from "../service/system.js";
+import { findRecord, systemSidecar } from "../service/apply.js";
+import { DEFAULT_INSTANCE, layout } from "../service/plan.js";
 import { planEntryWrite, planEntryRemove } from "./config-entry.js";
 import { resolveToolPackage, runToolManifest, binLaunch } from "./tool-package.js";
 import { readToolDeclaration, envForMode } from "./tool-declaration.js";
 import { shownName } from "../shown.js";
 import { packageVersion } from "../index.js";
-import { InstallerError, configError, conflictError } from "../errors.js";
+import { EXIT, InstallerError, configError, conflictError } from "../errors.js";
 
 const SKILL_NAME_RE = /^[a-z0-9]+(-[a-z0-9]+)*$/; // opencode.ai/docs/skills; also valid for Claude and Codex
 
@@ -37,6 +44,7 @@ function loadManifest(ctx) {
   const m = readManifest(ctx.manifestPath, packageVersion());
   m.entries = m.entries && typeof m.entries === "object" ? m.entries : {};
   m.tools = m.tools && typeof m.tools === "object" ? m.tools : {};
+  m.mcp = m.mcp && typeof m.mcp === "object" ? m.mcp : {};
   return m;
 }
 
@@ -149,6 +157,158 @@ export function installTool(ctx, spec, { force = false, dryRun = false } = {}) {
     report.action = p.cls === "conflict" ? "forced" : p.cls;
     return report;
   });
+}
+
+// ── install mcp (the sidecar's relay entry) ──────────────────────────────────
+
+const mcpKey = (ctx, server) => `${ctx.harness}:${scopeId(ctx)}:${server}`;
+
+/** The main socket an installed sidecar serves, from its record (a unix --listen, else the default). */
+function sidecarSocket(rec, home) {
+  const unix = typeof rec.listen === "string" ? /^unix:(.+)$/.exec(rec.listen) : null;
+  if (unix) return unix[1];
+  const L = layout({ service: "sidecar", instance: rec.instance, version: rec.version, scope: rec.scope, home,
+    runtimeDir: process.env.XDG_RUNTIME_DIR || null });
+  if (!L.socket) throw configError("The harness entry needs the sidecar's unix socket, and XDG_RUNTIME_DIR is not set for this shell. Run it with the same XDG_RUNTIME_DIR the sidecar's unit runs with.");
+  return L.socket;
+}
+
+/**
+ * The installed sidecar this entry is for: the caller's own record (a user install, or root's
+ * system install) when there is one, else a system instance's public record (so a member of
+ * group vbcdx can render the entry without root's install record, which is in root's home).
+ */
+function installedSidecar(ctx, instance, sys) {
+  // The caller's own record lives in their home, and its scope is the caller's: root's installs
+  // are system ones, anyone else's are user ones (src/service/index.js, whereOf).
+  const where = { scope: sys.uid === 0 ? "system" : "user", home: ctx.home };
+  let rec = null;
+  try {
+    rec = findRecord(sys, where, "sidecar", instance);
+  } catch (e) {
+    // "No sidecar instance … is installed" is the one answer that means: look for a system one.
+    // A record that is there but untrusted is a filesystem error and is never papered over.
+    if (!(e instanceof InstallerError) || e.code !== EXIT.CONFIG || !/^No sidecar instance "/.test(e.message)) throw e;
+  }
+  if (rec) {
+    return { instance, version: rec.version, scope: rec.scope,
+      relay: rec.binaries.find((b) => b.name === "vbcdx-mcp-relay") || null, socket: sidecarSocket(rec, ctx.home) };
+  }
+  const pub = systemSidecar(sys, instance);
+  return { instance, version: pub.version, scope: "system", relay: pub.relay, socket: pub.socket };
+}
+
+/**
+ * The relay the sidecar's own record names, checked before any entry points at it: present,
+ * executable, and byte-identical to the sha256 that install recorded from the signed release.
+ * A stale record (an older version's relay, or one replaced on disk) is refused here, so an
+ * entry is never written for a binary the installer cannot vouch for.
+ */
+function verifiedRelay(dep, sys) {
+  if (!dep.relay) {
+    throw conflictError(`Sidecar instance "${dep.instance}" is ${dep.version}, a release signed before the MCP relay shipped (`
+      + "vbcdx-mcp-relay): it has no relay to start. Upgrade the sidecar to a release that carries one "
+      + "(vbcdx install service sidecar --version <v>) and run install mcp again.");
+  }
+  let st;
+  try {
+    st = statSync(sys.path(dep.relay.path));
+  } catch (e) {
+    throw conflictError(`The relay the sidecar's record names is missing: ${dep.relay.path} (${e.code}). Reinstall the sidecar, then run install mcp again.`);
+  }
+  if (!st.isFile() || (st.mode & 0o111) === 0) throw conflictError(`The relay the sidecar's record names is not an executable file: ${dep.relay.path}. Reinstall the sidecar.`);
+  if (sha256(readFileSync(sys.path(dep.relay.path))) !== dep.relay.sha256) {
+    throw conflictError(`The relay at ${dep.relay.path} does not match the sha256 the sidecar's install recorded: `
+      + "it is not the signed binary that was verified. Reinstall the sidecar; nothing was written.");
+  }
+}
+
+/**
+ * `install mcp <org>`: register the sidecar's MCP server with one harness. The entry is the
+ * shipped relay with `--socket <main> --org <org>` and nothing else: no env, no headers, no url,
+ * so no key or session is written where the harness can read it. Re-running is the upgrade
+ * step: the entry names a versioned path, so when the installed sidecar's relay moved, an entry
+ * the installer still owns is rewritten and one edited since it wrote it is refused.
+ */
+export function installMcp(ctx, org, { force = false, dryRun = false, instance = DEFAULT_INSTANCE, sys = realSystem() } = {}) {
+  if (!ORG_RE.test(org)) throw configError(`An org id is 1-64 of A-Z a-z 0-9 _ - (got ${JSON.stringify(org)}).`);
+  const dep = installedSidecar(ctx, instance, sys);
+  verifiedRelay(dep, sys);
+  const serverName = `vbcdx-${org}`;
+  const target = mcpTarget(ctx, serverName);
+  if (!target) throw configError(`The ${ctx.harness} harness has no MCP configuration this installer writes.`);
+  const value = renderMcpEntry(ctx.harness, { server_name: serverName, env: [] },
+    relayLaunch({ relay: dep.relay.path, socket: dep.socket, org }));
+  const key = entryKey(target);
+  const manifest = loadManifest(ctx);
+  const plan = planEntryWrite({ absPath: target.file, format: target.format, path: target.path, value, recorded: manifest.entries[key] });
+  const record = { server_name: serverName, org, instance, version: dep.version, harness: ctx.harness, scope: scopeId(ctx),
+    relay: { path: dep.relay.path, sha256: dep.relay.sha256 }, socket: dep.socket, entry: key };
+  const report = { kind: "mcp", harness: ctx.harness, server: serverName, org, instance, version: dep.version,
+    relay: dep.relay.path, socket: dep.socket, file: target.file, action: plan.cls === "conflict" && force ? "forced" : plan.cls, dryRun, warnings: [] };
+  if (plan.cls === "conflict" && (!force || plan.content === null)) {
+    if (dryRun) return { ...report, conflict: plan.note };
+    throw refuse("change", target.file, plan.note);
+  }
+  if (dryRun) return report;
+  return withLocks(ctx, [target.file], () => {
+    const m = loadManifest(ctx);
+    const p = planEntryWrite({ absPath: target.file, format: target.format, path: target.path, value, recorded: m.entries[key] });
+    if (p.cls === "conflict" && (!force || p.content === null)) throw refuse("change", target.file, p.note);
+    if (p.cls !== "noop") {
+      ensureDir(dirname(target.file));
+      if (existsSync(target.file)) validateExistingFile(target.file);
+      atomicWrite(target.file, p.content, { mode: existingMode(target.file, target.mode) });
+    }
+    const prev = m.entries[key];
+    m.entries[key] = { file: target.file, format: target.format, path: target.path, digest: p.digest,
+      created_file: Boolean((prev && prev.created_file) || p.createsFile || fileCreated(m, target.file)),
+      harness: ctx.harness, tool: "vbcdx-sidecar" };
+    m.mcp[mcpKey(ctx, serverName)] = { ...record };
+    saveManifest(ctx, m);
+    report.action = p.cls === "conflict" ? "forced" : p.cls;
+    return report;
+  });
+}
+
+/**
+ * What `doctor` says about one recorded relay entry: the entry is still as written, the relay
+ * it names is the one the installed sidecar has now (an upgrade moves it) and still hashes as
+ * recorded. A removed sidecar leaves the entry in place; it fails here rather than starting a
+ * binary the installer no longer vouches for.
+ */
+function doctorMcp(ctx, m, recorded, sys) {
+  const problems = [];
+  const r = { server: recorded.server_name, org: recorded.org, instance: recorded.instance, version: recorded.version, checks: [] };
+  const ent = recorded.entry ? m.entries[recorded.entry] : null;
+  const step = ent ? planEntryRemove({ absPath: ent.file, format: ent.format, path: ent.path, recorded: ent }) : { cls: "absent" };
+  const state = step.cls === "absent" ? "missing" : step.cls === "conflict" ? "edited" : "as written";
+  r.checks.push({ check: "harness entry", ok: state === "as written", detail: `${ent ? ent.file : "?"}: ${state}` });
+  if (state !== "as written") problems.push(`harness entry ${state}`);
+  let dep = null;
+  try {
+    dep = installedSidecar(ctx, recorded.instance, sys);
+  } catch (e) {
+    if (!(e instanceof InstallerError)) throw e;
+    r.checks.push({ check: "sidecar", ok: false, detail: e.message.split("\n")[0] });
+    problems.push("sidecar not installed");
+  }
+  if (dep) {
+    const same = dep.relay ? dep.relay.path === recorded.relay.path && dep.relay.sha256 === recorded.relay.sha256 : false;
+    r.checks.push({ check: "relay", ok: same, detail: same ? recorded.relay.path
+      : `the sidecar now installs ${dep.relay ? dep.relay.path : "no relay"}; rerun \`vbcdx install mcp ${recorded.org}\` to re-render` });
+    if (!same) problems.push("relay path moved since the entry was written");
+    let hashOk = false;
+    try {
+      hashOk = sha256(readFileSync(sys.path(recorded.relay.path))) === recorded.relay.sha256;
+    } catch {
+      hashOk = false;
+    }
+    r.checks.push({ check: "relay sha256", ok: hashOk, detail: hashOk ? "as recorded" : `${recorded.relay.path} is missing or changed; reinstall the sidecar` });
+    if (!hashOk) problems.push("relay missing or changed");
+  }
+  r.ok = problems.length === 0;
+  return r;
 }
 
 // ── install agent ────────────────────────────────────────────────────────────
@@ -294,7 +454,9 @@ export function list(ctx) {
   }
   const tools = Object.values(m.tools).filter((t) => t.harness === ctx.harness)
     .map((t) => ({ server: t.server_name, package: t.package, version: t.version, scope: t.scope, tools: t.tools.length, file: t.entry ? m.entries[t.entry]?.file : null }));
-  return { harness: ctx.harness, manifest: ctx.manifestPath, tools, agents: [...agents].map(([role, files]) => ({ role, files: files.sort() })), skills };
+  const mcp = Object.values(m.mcp).filter((s) => s.harness === ctx.harness)
+    .map((s) => ({ server: s.server_name, org: s.org, instance: s.instance, version: s.version, relay: s.relay.path, file: s.entry ? m.entries[s.entry]?.file : null }));
+  return { harness: ctx.harness, manifest: ctx.manifestPath, tools, mcp, agents: [...agents].map(([role, files]) => ({ role, files: files.sort() })), skills };
 }
 
 // ── remove ───────────────────────────────────────────────────────────────────
@@ -340,9 +502,9 @@ function planOwnedKeysRemove(path, rec) {
   } catch (err) {
     // A merge key (or an alias the edit would dangle) cannot be edited in place:
     // refuse with a note, never let the internal error out as a raw throw.
-    return { cls: "conflict", note: `cannot be edited in place (${err && err.message ? err.message : err}); left untouched` };
+    return { cls: "conflict", note: `cannot be edited in place (${err.message}); left untouched` };
   }
-  const left = parsePy(content) || {};
+  const left = parsePy(content);
   const cls = Object.keys(left).length === 0 ? "delete-file" : "remove";
   let fresh;
   try {
@@ -350,7 +512,7 @@ function planOwnedKeysRemove(path, rec) {
   } catch (err) {
     // A cyclic alias (or any value canonical() cannot walk) means ownership cannot be
     // checked: refuse rather than guess, leaving the file and its record as they are.
-    return { cls: "conflict", note: `cannot be read in full (${err && err.message ? err.message : err}); left untouched` };
+    return { cls: "conflict", note: `cannot be read in full (${err.message}); left untouched` };
   }
   if (fresh !== rec.owned_digest) {
     return { cls: "conflict", removeAs: cls, content, note: "a key the installer owns was edited; --force removes the owned keys anyway" };
@@ -401,8 +563,8 @@ export function remove(ctx, kind, name, { force = false, dryRun = false } = {}) 
     let installedName = name;
     try {
       installedName = findSkill(name).name;
-    } catch (err) {
-      if (!(err instanceof InstallerError)) throw err;
+    } catch {
+      // No longer in the catalogue: keep the name it was installed under.
     }
     // Install only ever writes a SKILL_NAME_RE name, so no other is recorded as installed: say so
     // before a path is built from it (an error quoting that path would echo the typed value).
@@ -414,15 +576,38 @@ export function remove(ctx, kind, name, { force = false, dryRun = false } = {}) 
     if (!rec || !rec.skill) throw configError(`Skill ${shownName(name)} is not recorded as installed in ${dirname(dirname(dest))}.`);
     steps.push({ path: dest, step: planFileRemove(dest, rec), drop: (m) => { delete m.files[dest]; }, dir: dirname(dest) });
   } else if (kind === "agent") {
-    const roots = agentRoots(ctx, name);
+    // `remove agent all` takes back what `install agent all` wrote: every role recorded for this
+    // harness. Each role's own roots are still checked, so a manifest path outside the harness's
+    // directory is never a candidate.
+    const roles = name === "all"
+      ? new Set(Object.values(manifest.files).filter((r) => r.role && r.harness === ctx.harness).map((r) => r.role))
+      : new Set([name]);
     for (const [path, rec] of Object.entries(manifest.files)) {
-      if (rec.role !== name || rec.harness !== ctx.harness) continue;
-      if (!roots.some((r) => path.startsWith(r + sep))) continue;
+      if (!rec.role || rec.harness !== ctx.harness || !roles.has(rec.role)) continue;
+      if (!agentRoots(ctx, rec.role).some((r) => path.startsWith(r + sep))) continue;
       steps.push({ path, step: planFileRemove(path, rec), drop: (m) => { delete m.files[path]; } });
     }
-    if (!steps.length) throw configError(`Agent ${name} is not recorded as installed for ${ctx.harness} (${scopeId(ctx)}).`);
+    if (!steps.length) {
+      throw configError(name === "all"
+        ? `No agents are recorded as installed for ${ctx.harness} (${scopeId(ctx)}).`
+        : `Agent ${name} is not recorded as installed for ${ctx.harness} (${scopeId(ctx)}).`);
+    }
+  } else if (kind === "mcp") {
+    // `remove mcp <org>` names the org. Matching the server name too would take another org's
+    // entry whenever it comes first in the manifest: org ids may hold `-`, so org `acme` is the
+    // server `vbcdx-acme`, and another org is itself named `vbcdx-acme`.
+    const entry = Object.entries(manifest.mcp).find(([k, s]) => k.startsWith(`${ctx.harness}:${scopeId(ctx)}:`) &&
+      s.org === name);
+    if (!entry) throw configError(`No sidecar MCP server ${shownName(name)} is recorded as installed for ${ctx.harness} (${scopeId(ctx)}).`);
+    const [mkey, srv] = entry;
+    const ent = srv.entry ? manifest.entries[srv.entry] : null;
+    if (ent) {
+      steps.push({ path: ent.file, step: planEntryRemove({ absPath: ent.file, format: ent.format, path: ent.path, recorded: ent }),
+        drop: (m) => { delete m.entries[srv.entry]; } });
+    }
+    steps.push({ path: null, step: { cls: "record" }, drop: (m) => { delete m.mcp[mkey]; } });
   } else {
-    throw configError(`Unknown kind ${JSON.stringify(kind)}: use agent, skill or tool.`);
+    throw configError(`Unknown kind ${JSON.stringify(kind)}: use agent, skill, tool or mcp.`);
   }
 
   const conflicts = steps.filter((s) => s.step.cls === "conflict");
@@ -463,9 +648,10 @@ export function remove(ctx, kind, name, { force = false, dryRun = false } = {}) 
  * per-role credential, and every credential file still under the old credentials
  * directory (listed by path; none is opened, moved or deleted).
  */
-export function doctor(ctx, { env = process.env } = {}) {
+export function doctor(ctx, { env = process.env, sys = realSystem() } = {}) {
   const m = loadManifest(ctx);
   const results = [];
+  const mcp = Object.values(m.mcp).filter((s) => s.harness === ctx.harness).map((s) => doctorMcp(ctx, m, s, sys));
   for (const t of Object.values(m.tools).filter((x) => x.harness === ctx.harness)) {
     const problems = [];
     const r = { server: t.server_name, package: t.package, scope: t.scope, checks: [] };
@@ -520,5 +706,6 @@ export function doctor(ctx, { env = process.env } = {}) {
   }
   const leftovers = legacyCredentialLeftovers(ctx.config.legacyCredentialsDir)
     .map((path) => ({ path, detail: LEFTOVER_ADVICE }));
-  return { harness: ctx.harness, ok: results.every((r) => r.ok) && leftovers.length === 0, tools: results, leftovers };
+  return { harness: ctx.harness, ok: results.every((r) => r.ok) && mcp.every((r) => r.ok) && leftovers.length === 0,
+    tools: results, mcp, leftovers };
 }

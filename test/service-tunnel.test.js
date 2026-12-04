@@ -23,6 +23,9 @@ const PIN = `sha256:${"ab".repeat(32)}`;
 const CP = `vbcdx+https://cp.example:8443?auth=mtls&pin=${PIN}`;
 const CP2 = `vbcdx+https://cp2.example:8443?auth=mtls&pin=${PIN}`;
 const TOKEN = "vbx_enr_CANARY0123456789abcdefTOKEN";
+// A daemon line with every secret shape safeLine knows: key=value, a 40-char run, a JSON pair.
+const HOSTILE = `vbcdx-sidecar: password=CANARYPW ${"Z9".repeat(20)} {"token":"CANARYJSON"}`;
+const SAFE = 'vbcdx-sidecar: password=[redacted] [redacted] {"token":"[redacted]"}';
 
 function release(version = "0.1.0") {
   const root = tempDir("vbcdx-rel-");
@@ -596,7 +599,9 @@ test("doctor dials as vbcdx and reads the dial result from check --dial's summar
     [() => ({ status: 69, stderr: "vbcdx-sidecar: tunnel: connection refused\n" }), "vbcdx-sidecar: tunnel: connection refused"],
     [() => line(summary({ enrolled: true })), "check --dial exited 0 with no dial result"],
     [() => line(summary({ enrolled: true, dial: { ok: false, sidecar_id: "sc_7f3" } })), "check --dial exited 0 with no dial result"],
-    [() => ({ stdout: "sc_7f3\n" }), "check --dial exited 0 with no dial result"]]) {
+    [() => ({ stdout: "sc_7f3\n" }), "check --dial exited 0 with no dial result"],
+    // A secret-shaped line reaches the doctor only through safeLine.
+    [() => ({ status: 69, stderr: `${HOSTILE}\n` }), SAFE]]) {
     const bad = host({ enrolled: true, dial: answer });
     run(argv("sidecar", release(), ["--control-plane", CP]), bad);
     const r = run(["doctor", "--service", "sidecar"], bad);
@@ -638,6 +643,11 @@ test("doctor asks the running daemon with check --live: the live id must be the 
       "the running daemon is connected as sidecar sc_other, but the credential on disk dials as sc_7f3", false],
     // ok with no id is no live result.
     [() => line(summary({ enrolled: true, live: { ok: true } })), "check --live exited 0 with no live result", false],
+    // A secret-shaped line reaches the doctor only through safeLine.
+    [() => ({ status: 9, stderr: `${HOSTILE}\n` }), SAFE, false],
+    // The older-sidecar test reads the raw line, so redaction cannot hide an "unknown argument".
+    [() => ({ status: 2, stderr: 'vbcdx-sidecar: {"password":"unknown argument"} --live\n' }),
+      "not checked: this vbcdx-sidecar is older than check --live", true],
     // "unknown argument" in an earlier stderr line, not the failure line, is no old binary.
     [() => ({ status: 2, stderr: "note: unknown argument seen upstream\nvbcdx-sidecar: --instance needs a name\n" }),
       "vbcdx-sidecar: --instance needs a name", false],

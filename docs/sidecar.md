@@ -68,8 +68,31 @@ vbcdx config service sidecar <command> …      # sign-in, users, workspaces, ag
 vbcdx config service dispatch <command> …      # Dispatch, e.g. messages send|list (Keyhole and Dispatch, below)
 ```
 
-`--help` on either lists its commands. Keyhole has no `config service keyhole` commands in this
-version yet. They run as root, or as a member of group `vbcdx`
+`--help` on either lists its commands, and a command this build defers says so at the end of the
+line that names it: `(not supported by this version)`. Dispatch ships only its
+`messages` and `deliveries` commands. All 48 Keyhole commands are deferred in this build
+(`vbcdx config service keyhole --help` lists them, each marked), so Keyhole is not usable from
+the command line yet. The sidecar's own area defers these 15:
+
+| command | this build |
+| --- | --- |
+| `vbcdx config service sidecar enroll` | deferred: `(not supported by this version)` |
+| `vbcdx config service sidecar agents join` | deferred: `(not supported by this version)` |
+| `vbcdx config service sidecar agents rotate-token` | deferred: `(not supported by this version)` |
+| `vbcdx config service sidecar auth disconnect` | deferred: `(not supported by this version)` |
+| `vbcdx config service sidecar auth login sso` | deferred: `(not supported by this version)` |
+| `vbcdx config service sidecar cache status` | deferred: `(not supported by this version)` |
+| `vbcdx config service sidecar caller-token rotate` | deferred: `(not supported by this version)` |
+| `vbcdx config service sidecar tools disable` | deferred: `(not supported by this version)` |
+| `vbcdx config service sidecar tools enable` | deferred: `(not supported by this version)` |
+| `vbcdx config service sidecar tools list` | deferred: `(not supported by this version)` |
+| `vbcdx config service sidecar users invite` | deferred: `(not supported by this version)` |
+| `vbcdx config service sidecar workspace connect` | deferred: `(not supported by this version)` |
+| `vbcdx config service sidecar workspace connection` | deferred: `(not supported by this version)` |
+| `vbcdx config service sidecar workspace disconnect` | deferred: `(not supported by this version)` |
+| `vbcdx config service sidecar workspace members check` | deferred: `(not supported by this version)` |
+
+The commands run as root, or as a member of group `vbcdx`
 with installer 0.2.5 or later (`sudo usermod -aG vbcdx <user>`, then log in again). A session
 belongs to the sidecar it was made on and to the local user who made it.
 

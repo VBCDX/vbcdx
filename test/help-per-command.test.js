@@ -3,7 +3,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -31,11 +31,13 @@ const INSTALL = [...INSTALL_COMMON, ...SIDECAR_ONLY, ...CONTROL_ONLY, ...DISPATC
 const CASES = [
   { argv: ["install", "service", "--help"], flags: INSTALL, own: ["install service <service>"],
     not: ["doctor", "service <service>", "remove "], options: false },
-  { argv: ["install", "agent", "--help"], flags: ["--harness"], own: ["install agent", "install skill", "install tool"],
+  { argv: ["install", "agent", "--help"], flags: ["--harness"], own: ["install agent", "install skill", "install tool", "install mcp"],
+    not: ["doctor", "remove "], options: true },
+  { argv: ["install", "mcp", "--help"], flags: ["--harness", "--instance"], own: ["install mcp", "install agent"],
     not: ["doctor", "remove "], options: true },
   { argv: ["remove", "service", "--help"], flags: REMOVE_OPTIONS, own: ["remove  service <service>"],
     not: ["install service <service>", "install agent"], options: false },
-  { argv: ["remove", "agent", "x", "--help"], flags: ["--harness"], own: ["remove <agent|skill|tool>"], not: ["install agent", "doctor"], options: true },
+  { argv: ["remove", "agent", "x", "--help"], flags: ["--harness"], own: ["remove <agent|skill|tool|mcp>"], not: ["install agent", "doctor"], options: true },
   { argv: ["doctor", "--help"], flags: [...DOCTOR_OPTIONS, "--harness"], own: ["doctor  --service", "doctor "], not: ["remove", "install"], options: true },
   { argv: ["doctor", "--service", "sidecar", "--help"], flags: DOCTOR_OPTIONS, own: ["doctor  --service"], not: ["remove", "install"], options: false },
   { argv: ["service", "--help"], flags: SERVICE_OPTIONS, words: ACTIONS, own: ["service <service>"], not: ["install", "doctor"], options: false },
@@ -93,17 +95,21 @@ test("an option a command doesn't take still exits 2, naming it", () => {
   assert.match(r.stderr, /--bogus/);
 });
 
-// A private HOME and runtime dir, so the passthrough finds no user-scope sidecar. A system
-// sidecar is found through /etc, which a test can't redirect: on such a host, skip rather than
-// run the real vbcdx-svc.
-test("config service … --help still goes to the sidecar's vbcdx-svc, not to this help", { skip: existsSync("/etc/vbcdx/default/install.json") && "a system sidecar is installed here" }, () => {
+// A private HOME and runtime dir, and an instance name no host installs: the passthrough then
+// reaches the same "no such instance" answer everywhere, whether or not this host has a system
+// sidecar in /etc (which a test can't redirect). The positive case — the passthrough running the
+// recorded vbcdx-svc over a test root — is in test/service-apply.test.js.
+test("config service … --help still goes to the sidecar's vbcdx-svc, not to this help", () => {
   const home = mkdtempSync(join(tmpdir(), "vbcdx-help-"));
   try {
-    const r = run(["config", "service", "sidecar", "--help"], { PATH: process.env.PATH, HOME: home, XDG_RUNTIME_DIR: home });
+    const r = run(["config", "service", "sidecar", "--instance", "zz-no-such-instance", "--help"],
+      { PATH: process.env.PATH, HOME: home, XDG_RUNTIME_DIR: home });
     assert.ok(!r.stdout.includes("All commands: vbcdx --help"), r.stdout);
     // It reached the passthrough: the sidecar instance lookup, which finds none here.
     assert.equal(r.status, 2, r.stderr);
-    assert.match(r.stderr, /No sidecar instance "default" is installed/);
+    // The typed name is withheld from the message, and what follows "is installed" is the same
+    // on every host: nothing is installed for this user, and no system instance of that name.
+    assert.match(r.stderr, /No sidecar instance "<not shown>" is installed/);
   } finally {
     rmSync(home, { recursive: true, force: true });
   }

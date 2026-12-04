@@ -25,7 +25,6 @@ function parseSelection(raw) {
       out.push(item);
     }
   }
-  if (out.length === 0) throw configError("--agents selected no agents.");
   return out;
 }
 

@@ -14,6 +14,15 @@ One installer for agent packs, skills and MCP tool packages, across **Claude Cod
 vbcdx ships no agents of its own. Install an agent pack next to it, for example
 [`@vbcdx/dev-agents-plugin`](https://github.com/VBCDX/dev-agents-plugin).
 
+## Workspaces
+
+Everything should be tied to a workspace. This is a core tenet.
+
+A workspace is what one team shares: the agents installed for it, the tools bound to those
+agents, and the messages between them. Every service command takes one, written `<WS>` in its
+usage, and your workspace id comes from whoever administers the workspace — your operator — not
+from vbcdx.
+
 ## Requirements
 
 - Linux or macOS
@@ -49,21 +58,28 @@ On macOS, use the installer from [nodejs.org](https://nodejs.org/) (Node 22 LTS)
 
 ## Install
 
-First set the `@vbcdx` scope's registry, in the npm config of the user who runs vbcdx, to the
-registry you install from. Until the public release that is the test registry, whose address comes
-from your operator; reading it needs no login. (Without this line npm takes `@vbcdx/vbcdx` from the
-public registry, which holds only an older release without the service commands.)
-
-```sh
-npm config set @vbcdx:registry https://<registry>/
-```
-
-Then install:
+vbcdx is published on npmjs as `@vbcdx/vbcdx`:
 
 ```sh
 npm install -g @vbcdx/vbcdx
 vbcdx --version
 ```
+
+On npmjs `latest` is the release — `0.4.0-rc.1` today — with the old `0.1.1` deprecated in its
+favour, and npmjs carries no `next` tag. `vbcdx --version` must print that same version: it
+catches a wrong registry before anything is installed on top of it.
+
+To install from another registry (a mirror, or a test registry your operator names), set the
+`@vbcdx` scope's registry first, in the npm config of the user who runs vbcdx:
+
+```sh
+npm config set @vbcdx:registry https://<registry>/
+```
+
+**`vbcdx: command not found` right after the install:** npm put the command in its global `bin`
+directory, and that directory is not on your PATH. `npm prefix -g` prints the prefix; the command is
+in its `bin` (`/usr/local/bin` for the tarball above, which is already on PATH). With nvm, a user
+prefix or another Node layout, add that `bin` to PATH, or run it by its full path.
 
 vbcdx uses the same npm config when it fetches a service (`vbcdx install service … --version`).
 
@@ -134,16 +150,54 @@ vbcdx config  service sidecar|keyhole|dispatch <args…>      the service's own 
 vbcdx list    services
 ```
 
-- [docs/sidecar.md](docs/sidecar.md): the sidecar, on each host where agents run.
-- [docs/control-plane.md](docs/control-plane.md): the control plane (auth and registry), its tunnel,
+The path this build supports runs from `vbcdx config service sidecar auth login pw` (sign in) to
+`vbcdx config service sidecar workspace create` or `list`, then
+`vbcdx config service dispatch messages send` or `list`, and
+`vbcdx config service dispatch deliveries list` or `ack`. Dispatch ships only messages and
+deliveries, and Keyhole ships none of its commands yet. A command this build defers is still
+listed by `config service <area> --help`, with `(not supported by this version)` at the end of the
+line that names it; [docs/sidecar.md](https://github.com/VBCDX/vbcdx/blob/main/docs/sidecar.md)
+lists the sidecar's deferred commands.
+
+- [docs/sidecar.md](https://github.com/VBCDX/vbcdx/blob/main/docs/sidecar.md): the sidecar, on each host where agents run.
+- [docs/control-plane.md](https://github.com/VBCDX/vbcdx/blob/main/docs/control-plane.md): the control plane (auth and registry), its tunnel,
   connecting sidecars, users and workspaces.
-- [docs/dispatch-server.md](docs/dispatch-server.md): the Dispatch server, next to the control plane.
-- [docs/keyhole-server.md](docs/keyhole-server.md): the Keyhole server, on the control plane's host (installer 0.2.5 or later).
-- [docs/security.md](docs/security.md): what this protects: the secrets and where they live, what you trust, how to cut access off, and this release's limits.
+- [docs/dispatch-server.md](https://github.com/VBCDX/vbcdx/blob/main/docs/dispatch-server.md): the Dispatch server, next to the control plane.
+- [docs/keyhole-server.md](https://github.com/VBCDX/vbcdx/blob/main/docs/keyhole-server.md): the Keyhole server, on the control plane's host (installer 0.2.5 or later).
+- [docs/security.md](https://github.com/VBCDX/vbcdx/blob/main/docs/security.md): what this protects: the secrets and where they live, what you trust, how to cut access off, and this release's limits.
 
 `--version` names a release of the service's npm package (`@vbcdx/sidecar`, which also carries
 the control plane, `@vbcdx/dispatch` or `@vbcdx/keyhole`). See what is published with
 `npm view @vbcdx/sidecar versions dist-tags` (or that package's name).
+
+### Giving a harness the sidecar's MCP server
+
+`vbcdx install mcp <org> --harness=<h>` writes one MCP server entry into that harness's
+configuration, so an agent can call the sidecar's tools for one organization. The entry is the
+`vbcdx-mcp-relay` binary from the same signed sidecar release, started with
+`--socket <the instance's main socket> --org <org>` and nothing else:
+
+```json
+{ "type": "stdio", "command": "/usr/local/lib/vbcdx/sidecar/0.4.0/vbcdx-mcp-relay",
+  "args": ["--socket", "/run/vbcdx/default.sock", "--org", "acme"] }
+```
+
+It holds no key, no header and no URL, and the relay itself reads no environment and no file
+but the socket. Which tools it lists is what the control plane has granted the caller's uid in
+that org: the entry names an org, never a tool or a grant. `vbcdx-mcp-relay` ships in the sidecar
+release from 0.4.0 (`0.4.0-rc.1` was the first tag carrying it); a sidecar from an earlier release
+has no relay, and `install mcp` stops and says so (exit 5) instead of writing an entry that would
+not start.
+
+Run it as the user the agent runs as, on the sidecar's host (a member of group `vbcdx` for a
+system install reads the socket and the instance's public record; root's own install record stays
+in root's home). `--instance` picks a sidecar instance other than `default`.
+
+The entry names a versioned path, so **run `install mcp <org>` again after upgrading the
+sidecar**: an entry the installer still owns is rewritten to the new version, and one you edited
+since is a conflict (exit 5) that `--force` replaces. Until it is rewritten, `doctor` reports the
+moved relay and the entry fails closed, because the upgrade deleted the previous version's
+directory. `vbcdx remove mcp <org> --harness=<h>` takes the entry out again.
 
 ## Commands
 
@@ -151,9 +205,10 @@ the control plane, `@vbcdx/dispatch` or `@vbcdx/keyhole`). See what is published
 vbcdx install agent <id>[,<id>...]|all --harness=<h>
 vbcdx install skill <name>              --harness=<h>
 vbcdx install tool  <package|path>      --harness=<h>
+vbcdx install mcp   <org> [--instance <i>] --harness=<h>
 vbcdx packs                             list agent packs, roles, skills and contracts
 vbcdx list                              --harness=<h>
-vbcdx remove <agent|skill|tool> <name>  --harness=<h>
+vbcdx remove <agent|skill|tool|mcp> <name> --harness=<h>
 vbcdx doctor                            --harness=<h>
 vbcdx fetch   [--sources=<file>] [--lock=<file>] [--store=<dir>]
 vbcdx sources [--lock=<file>]
@@ -168,6 +223,7 @@ Harnesses: `claude`, `codex`, `opencode`, `hermes`.
 | `--scope=<user\|project>` | `user` (default) or `project` (writes into the current Git worktree; not for Hermes) |
 | `--env=<absolute path>` | use a [configuration file](#configuration-file) instead of the harness defaults |
 | `--lock=<file>` | take packs and tools only from a lock written by `vbcdx fetch` |
+| `--instance=<i>` | the sidecar instance `install mcp` writes the entry for (default `default`) |
 | `--force` | replace files edited since vbcdx wrote them, and files at a target path that vbcdx didn't write |
 | `--dry-run` | report what would change, write nothing |
 | `--json` | machine-readable output |
@@ -287,15 +343,16 @@ stored in Keyhole, and the sidecar on the agent's host uses it for one call:
    and passes back the service's reply.
 
 In this flow the agent, its harness and their configuration files never hold the key.
-[`docs/security.md`](docs/security.md) says where each secret lives, who can read it and how
-to cut access off. [`docs/sidecar.md`](docs/sidecar.md) and
-[`docs/keyhole-server.md`](docs/keyhole-server.md) say how to install the sidecar and Keyhole.
+[`docs/security.md`](https://github.com/VBCDX/vbcdx/blob/main/docs/security.md) says where each secret lives, who can read it and how
+to cut access off. [`docs/sidecar.md`](https://github.com/VBCDX/vbcdx/blob/main/docs/sidecar.md) and
+[`docs/keyhole-server.md`](https://github.com/VBCDX/vbcdx/blob/main/docs/keyhole-server.md) say how to install the sidecar and Keyhole.
 
 vbcdx writes no key anywhere:
 
 - It writes no credential file and reads none.
 - An MCP entry it writes is a local command with references to non-secret settings. It
-  never has a header, a URL or a variable that holds a key.
+  never has a header, a URL or a variable that holds a key. The sidecar's own entry
+  (`install mcp`) has no variable at all: it is the shipped relay with the socket and the org.
 - `install tool` refuses a tool package that asks for a key. Register that tool in Keyhole.
 - This version writes no harness entry for a Keyhole tool yet.
 
@@ -452,7 +509,8 @@ hermes -p code-agent chat
 
 - `config.yaml` is merged, not replaced: vbcdx owns the toolsets, the model and its own
   MCP entries, and keeps every other setting, including ones saved from Hermes Web UI.
-  An MCP entry is the local command of a tool registered with `install tool`.
+  An MCP entry is the local command of a tool registered with `install tool`, or the
+  sidecar's relay (`install mcp`).
 - Each role's tool allow-list is applied on every platform, and every other toolset is
   disabled.
 - The profiles target Hermes Agent v0.21.5.

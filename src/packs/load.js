@@ -59,7 +59,7 @@ function checkKeys(obj, node, label, errors) {
   for (const k of Object.keys(obj)) {
     if (!allowed.includes(k)) errors.push(`${label}: unknown field ${JSON.stringify(k)}.`);
   }
-  for (const k of node.required || []) {
+  for (const k of node.required) {
     if (!(k in obj)) errors.push(`${label}: missing required field ${k}.`);
   }
 }
@@ -285,7 +285,7 @@ function packSubdir(dir, rel, key, source) {
  *   { name, description, package, version, dir, rolesDir, skillsDir, contracts, contractTags,
  *     roles: [{ id, prompt, descriptor, pack, contractTags }] }
  */
-export function readPack(packageDir, { spec } = {}) {
+export function readPack(packageDir, { spec, origin = null } = {}) {
   const dir = realpathSync(packageDir);
   const source = join(dir, PACK_DECLARATION_FILE);
   if (!existsSync(source)) throw configError(`${dir} has no ${PACK_DECLARATION_FILE}; it is not a VBCDX agent pack.`);
@@ -327,6 +327,9 @@ export function readPack(packageDir, { spec } = {}) {
     package: pkg.name,
     version: String(pkg.version || ""),
     dir,
+    // Where this pack came from, when the caller knows (a lock source, a --pack name, an overlay):
+    // an error names that, never the directory, which may sit under a value the backstop redacts.
+    source: origin ? Object.freeze({ ...origin }) : null,
     rolesDir,
     skillsDir,
     contracts,

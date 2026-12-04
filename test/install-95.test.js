@@ -717,7 +717,7 @@ test("parseVbcdxArgs validates commands, kinds, names and options", () => {
   assert.deepEqual(parseVbcdxArgs(["packs", "--pack=a", "--json"]).packs, ["a"]);
   const bad = [
     [["frobnicate", "--harness=claude"], /Unknown command/],
-    [["install", "widget", "x", "--harness=claude"], /agent, skill or tool/],
+    [["install", "widget", "x", "--harness=claude"], /agent, skill, tool or mcp/],
     [["install", "tool", "--harness=claude"], /needs a name/],
     [["install", "agent", "Bad_Id", "--harness=claude"], /Unknown agent ID/],
     [["install", "tool", "a", "--harness=claude", "--pack=x"], /install tool does not take --pack/],
@@ -1003,6 +1003,26 @@ test("doctor checks the settings the package declares now, not the ones recorded
   const bad = doctor(ctxFor("claude", home), { env: { FJ_URL: "x" } });
   assert.ok(bad.tools[0].checks.some((c) => c.check === "declaration" && !c.ok));
   assert.ok(bad.tools[0].checks.some((c) => c.check === "env FJ_URL" && c.ok));
+}));
+
+// `install agent all` writes every role of the loaded packs; `remove agent all` takes exactly
+// that set back, and only for the harness it was installed for. It used to answer "Agent all is
+// not recorded as installed" and exit 2, leaving the reader to remove each role by hand.
+test("remove agent all takes back every agent install agent all wrote, and nothing else", () => withHome((home) => {
+  mkdirSync(join(home, ".claude"));
+  let r = vbcdx(home, ["install", "agent", "all", "--harness=claude", "--json"]);
+  assert.equal(r.status, 0, r.stderr);
+  const roles = JSON.parse(r.stdout).generated.map((g) => g.role);
+  assert.deepEqual(roles, [...FIXTURE_IDS]);
+  r = vbcdx(home, ["remove", "agent", "all", "--harness=claude", "--json"]);
+  assert.equal(r.status, 0, r.stderr);
+  const removed = JSON.parse(r.stdout).removed.map((x) => x.path);
+  assert.equal(removed.length, roles.length, removed.join("\n"));
+  for (const role of roles) assert.ok(!existsSync(join(home, ".claude", "agents", `${role}.md`)), role);
+  // Nothing left to take back, and the refusal names the harness rather than an id.
+  r = vbcdx(home, ["remove", "agent", "all", "--harness=claude"]);
+  assert.equal(r.status, EXIT.CONFIG);
+  assert.match(r.stderr, /No agents are recorded as installed for claude \(user:.*\)\.$/m);
 }));
 
 test("install agent all installs every role of the loaded packs; an unknown id names the loaded roles", () => withHome((home) => {

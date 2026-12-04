@@ -62,7 +62,8 @@ describe("src/cli/args.js coverage, part 1", () => {
   });
 
   test("no reachable --agents value produces the 'selected no agents' branch", () => {
-    // src/cli/args.js 28
+    // src/cli/args.js 16-28. The "selected no agents" arm was dead (an empty item throws at :21)
+    // and was deleted; the message must still never come back for these values.
     const id = FIXTURE_IDS[0];
     const rejected = [" ", ",", ",,", `${id},`, `,${id}`];
     for (const raw of rejected) {

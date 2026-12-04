@@ -6,7 +6,7 @@ import { closeSync, constants, existsSync, fstatSync, mkdtempSync, mkdirSync, op
 import { isAbsolute, join, resolve } from "node:path";
 import { EXIT, conflictError, configError } from "../errors.js";
 import { hostPlatform, verifyRelease, SERVICES } from "./artifact.js";
-import { parseListen, parseControlPlane, parseTunnel, parseDispatch, parseKeyhole, buildPlan, PROFILES, notInstallable } from "./plan.js";
+import { parseListen, parseControlPlane, parseTunnel, parseDispatch, parseKeyhole, buildPlan, DEFAULT_INSTANCE, PROFILES, notInstallable } from "./plan.js";
 import { RELEASE_KEYS } from "./trust.js";
 import { readPemCerts } from "./pem.js";
 import { realSystem } from "./system.js";
@@ -14,6 +14,7 @@ import { requireCommand } from "./areas.js";
 import { CONFIG_AREAS } from "./args.js";
 import { recordLock, unrecordedLeftovers } from "./leftovers.js";
 import { carryOver } from "./carry.js";
+import { NOT_SHOWN } from "../shown.js";
 import { applyInstall, applyRemove, kekRefusal, configExec, doctorService, downgradeOf, findRecord, planChanges, listServices, planConflicts, backupClashes, listenInUse, recordFor, recordedInstances, serviceAction, systemSidecar } from "./apply.js";
 
 /**
@@ -219,19 +220,23 @@ export function runService(opts, deps = {}) {
           // Over an installed instance: an upgrade (or downgrade) of it, and only what changes.
           const upgrade = rec && !downgrade && rec.version !== plan.version ? { from: rec.version, to: plan.version } : null;
           const changes = rec ? planChanges(sys, plan, rec) : null;
-          return { kind: "plan", report: { dryRun: true, ...plan, conflicts, kept: keep, force: Boolean(opts.force), backup_clashes: clashes,
-            lock, leftovers, listen_in_use: busy, downgrade, refused, upgrade, changes, ...(link_steps ? { link_steps } : {}) }, code };
+          const report = { dryRun: true, ...plan, conflicts, kept: keep, force: Boolean(opts.force), backup_clashes: clashes,
+            lock, leftovers, listen_in_use: busy, downgrade, refused, upgrade, changes, ...(link_steps ? { link_steps } : {}) };
+          return { kind: "plan", report, code };
         }
         const token = readEnrollToken(opts, sys, deps.readStdin);
         const cert = readServiceCert(opts);
-        return { kind: "install", report: applyInstall(plan, sys, { token, cert, force: Boolean(opts.force), allowDowngrade: Boolean(opts.allowDowngrade) }), code: 0 };
+        const report = applyInstall(plan, sys, { token, cert, force: Boolean(opts.force), allowDowngrade: Boolean(opts.allowDowngrade) });
+        return { kind: "install", report, code: 0 };
       } finally {
         cleanup();
       }
     }
-    case "remove":
-      return { kind: "remove", report: applyRemove({ where: whereOf(host), service: opts.service,
-        instance: opts.instance, wipe: opts.wipe, dryRun: opts.dryRun }, sys), code: 0 };
+    case "remove": {
+      const report = applyRemove({ where: whereOf(host), service: opts.service,
+        instance: opts.instance, wipe: opts.wipe, dryRun: opts.dryRun }, sys);
+      return { kind: "remove", report: { ...report, instance: opts.instance, instance_typed: opts.instance !== DEFAULT_INSTANCE }, code: 0 };
+    }
     case "list":
       return { kind: "list", report: { services: listServices(sys, whereOf(host)) }, code: 0 };
     case "doctor": {
@@ -243,10 +248,10 @@ export function runService(opts, deps = {}) {
         // Not installed, but an interrupted install may have left files or a lock behind: name them.
         const report = partialState(sys, where, opts);
         if (!report) throw e;
-        return { kind: "doctor", report, code: 5 };
+        return { kind: "doctor", report: { ...report, instance_typed: opts.instance !== DEFAULT_INSTANCE }, code: 5 };
       }
       const report = doctorService(sys, rec, deps);
-      return { kind: "doctor", report, code: report.ok ? 0 : 5 };
+      return { kind: "doctor", report: { ...report, instance_typed: opts.instance !== DEFAULT_INSTANCE }, code: report.ok ? 0 : 5 };
     }
     case "service":
       return { kind: "passthrough", report: null,
@@ -264,7 +269,8 @@ export function runService(opts, deps = {}) {
       const own = recordFor(sys, { ...where, service: "sidecar", instance });
       const rec = own || (host.uid !== 0 ? systemSidecar(sys, instance) : findRecord(sys, where, "sidecar", instance));
       requireCommand(rec, opts.passthrough);
-      return { kind: "passthrough", report: null, code: configExec(sys, rec, opts.passthrough) };
+      // `deps.env` is the caller's environment in tests; unset, configExec reads process.env.
+      return { kind: "passthrough", report: null, code: configExec(sys, rec, opts.passthrough, { env: deps.env }) };
     }
     default:
       throw configError(`Unknown service command: ${opts.command}.`);
@@ -285,9 +291,10 @@ function partialState(sys, where, opts) {
     hint: `an interrupted install left these; rerun vbcdx install service ${opts.service} to finish it` };
 }
 
-// vbcdx-svc reads --instance itself (from `<svc> …`); the installer only needs it to find the record.
+// vbcdx-svc reads --instance itself (from `<svc> …`); the installer only needs it to find the record
+// and to withhold it from an error (bin/vbcdx.js, which `config service` leaves it to this parser for).
 // Only up to `--`: after it every argument is vbcdx-svc's positional, even one spelled --instance.
-function instanceFrom(argv) {
+export function instanceFrom(argv) {
   for (let i = 0; i < argv.length; i++) {
     if (argv[i] === "--") break;
     if (argv[i] === "--instance" && argv[i + 1]) return argv[i + 1];
@@ -296,11 +303,87 @@ function instanceFrom(argv) {
   return "default";
 }
 
+const escaped = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+// The directories a plan puts an instance under (layout(), plan.js): each profile's state, config
+// and run root, and the user-scope state root under ~/.vbcdx. A path segment is the instance only
+// when one of these is its parent, so an instance named `sidecar` or `lib` cannot hide the
+// service's own directory or a shared one.
+const INSTANCE_DIRS = Object.freeze([...new Set([
+  ...Object.values(PROFILES).flatMap((p) => [p.stateRoot, p.confRoot, p.runDir]),
+  "/.vbcdx/services",
+])]);
+// The unit names its state dir as StateDirectory=<profile>/<i>, where <profile> is the basename of
+// the profile's state root: vbcdx, vbcdx-control, vbcdx-dispatch, vbcdx-keyhole.
+const STATE_DIRS = Object.values(PROFILES).map((p) => p.stateRoot.split("/").pop())
+  .sort((a, b) => b.length - a.length).join("|");
+
+/**
+ * The caller-typed instance, removed from a line. A plan embeds it in a handful of shapes: as a
+ * child of one of INSTANCE_DIRS (`/var/lib/vbcdx/<i>`, `/run/vbcdx/<i>.sock`), in the unit's file
+ * name (`vbcdx-sidecar-<i>.service`), in the unit's `StateDirectory=` and description, as the
+ * record's `instance` value, in an argv `--instance <i>`, and in a message quoting it
+ * (`instance "<i>"`, and `<service> "<i>" was installed with --service none`). Those are the only
+ * shapes replaced, each by its own delimiter,
+ * so an instance named `dev` cannot rewrite `0.1.0-dev.13` or a hyphenated word, and one named `a`
+ * cannot rewrite a word. The value itself still names the record, the unit and every path the
+ * install writes: only the printed form changes.
+ */
+export function redactInstance(text, instance) {
+  const i = escaped(instance);
+  const dirs = INSTANCE_DIRS.map(escaped).join("|");
+  return String(text)
+    .replace(new RegExp(`(^|\\s)--instance=${i}(?=\\s|$)`, "g"), `$1--instance=${NOT_SHOWN}`)
+    .replace(new RegExp(`(^|\\s)--instance ${i}(?=\\s|$)`, "g"), `$1--instance ${NOT_SHOWN}`)
+    .replace(new RegExp(`-${i}(?=\\.service\\b)`, "g"), `-${NOT_SHOWN}`)
+    .replace(new RegExp(`("instance"\\s*:\\s*")${i}(?=")`, "g"), `$1${NOT_SHOWN}`)
+    .replace(new RegExp(`\\(instance ${i}\\)`, "g"), `(instance ${NOT_SHOWN})`)
+    // A message quoting it: `no sidecar instance "<i>" is recorded`, `instance '<i>' runs …`.
+    .replace(new RegExp(`(instance )(["'])${i}\\2`, "g"), `$1$2${NOT_SHOWN}$2`)
+    // The service action's error for a record installed with --service none: the word before the
+    // quote is the service, not `instance`, so the rule above does not see it. The sentence after
+    // the quote is the anchor, so no other quoted value is touched.
+    .replace(new RegExp(`(["'])${i}\\1(?= was installed with --service none)`, "g"), `$1${NOT_SHOWN}$1`)
+    .replace(new RegExp(`(${dirs})/${i}(?=/|[."'\\s)]|$)`, "g"), `$1/${NOT_SHOWN}`)
+    // A user-scope socket lives under the caller's own runtime directory (layout(), plan.js), and
+    // the unit's StateDirectory names the instance's state dir by hand.
+    .replace(new RegExp(`(/vbcdx/)${i}(?=\\.(?:admin\\.)?sock\\b)`, "g"), `$1${NOT_SHOWN}`)
+    .replace(new RegExp(`(^|\\s)(StateDirectory=(?:${STATE_DIRS})/)${i}(?=\\s|$)`, "g"), `$1$2${NOT_SHOWN}`);
+}
+
+/**
+ * The same pass over a report, for `--json`: every string in it, at any depth. The `instance` field
+ * holds the value alone, with no delimiter to go by, so it is compared as a value; every other
+ * string carries the value only in the shapes redactInstance knows.
+ */
+function redactReport(value, instance, key = null) {
+  if (typeof value === "string") return key === "instance" && value === instance ? NOT_SHOWN : redactInstance(value, instance);
+  // An argv array carries the instance as its own element, after --instance.
+  if (Array.isArray(value)) {
+    return value.map((v, i) => (typeof v === "string" && v === instance && value[i - 1] === "--instance"
+      ? NOT_SHOWN : redactReport(v, instance, key)));
+  }
+  if (value && typeof value === "object") {
+    return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, redactReport(v, instance, k)]));
+  }
+  return value;
+}
+
+/**
+ * A report as it may be printed: a typed instance is a value, and no print of one repeats it, in
+ * the human form or in `--json` (where the field itself says the value was not shown). The default
+ * instance was not typed, so it still names itself. The report the callers keep is untouched.
+ */
+export function shownReport(report, instance) {
+  return instance && instance !== DEFAULT_INSTANCE ? redactReport(report, instance) : report;
+}
+
 /** The human form of each report. */
 export function humanReport(kind, r) {
   const body = humanBody(kind, r);
   const warnings = ((r && r.warnings) || []).map((w) => `warning: ${w}`);
-  return [...warnings, body].filter(Boolean).join("\n");
+  const text = [...warnings, body].filter(Boolean).join("\n");
+  return r && r.instance_typed && r.instance ? redactInstance(text, r.instance) : text;
 }
 function humanBody(kind, r) {
   if (kind === "plan") return humanPlan(r);
@@ -313,9 +396,10 @@ function humanBody(kind, r) {
     const legacy = r.legacy_removed ? [`  removed ${r.legacy_removed} (an old modules.toml; the sidecar has no modules)`]
       : r.legacy_not_removed ? [`  could not remove ${r.legacy_not_removed.path} (${r.legacy_not_removed.reason}): an old modules.toml `
         + "the sidecar ignores; it stays recorded, so the next upgrade or remove takes it out"] : [];
-    if (!r.changed) return [`install service ${r.service} ${r.version} (${r.instance}): already in place, nothing changed`, ...kept, ...next].join("\n");
+    const instance = r.instance_typed ? NOT_SHOWN : r.instance;
+    if (!r.changed) return [`install service ${r.service} ${r.version} (${instance}): already in place, nothing changed`, ...kept, ...next].join("\n");
     const from = r.upgraded_from ? `, upgraded from ${r.upgraded_from}` : r.downgraded_from ? `, downgraded from ${r.downgraded_from} (--allow-downgrade)` : "";
-    return [`Installed service ${r.service} ${r.version} as instance ${r.instance} (${r.scope})${from}`,
+    return [`Installed service ${r.service} ${r.version} as instance ${instance} (${r.scope})${from}`,
       r.unit ? `  unit ${r.unit}${r.started ? " (started)" : " (enabled, not started)"}` : "  no unit (--service none)",
       `  listen ${r.listen}`, ...(r.enrolled ? [`  enrolled with the control plane as ${r.enrolled}`] : []), ...kept, ...replaced, ...legacy, ...next].join("\n");
   }
@@ -333,7 +417,8 @@ function humanBody(kind, r) {
     return r.services.map((s) => `${s.service}  ${s.instance}  ${s.version}  ${s.scope}  ${s.state}  ${s.listen}`).join("\n");
   }
   if (kind === "doctor") {
-    return [`doctor ${r.service} (${r.instance}, ${r.version}): ${r.ok ? "ok" : "problems found"}`,
+    const instance = r.instance_typed ? NOT_SHOWN : r.instance;
+    return [`doctor ${r.service} (${instance}, ${r.version}): ${r.ok ? "ok" : "problems found"}`,
       ...r.checks.map((c) => `  ${c.ok ? "ok  " : "FAIL"} ${c.check}: ${c.detail}`), ...(r.hint ? [`  ${r.hint}`] : [])].join("\n");
   }
   return "";
@@ -375,7 +460,10 @@ export function humanPlan(p) {
     : p.upgrade ? `Planned upgrade service ${p.service} ${p.upgrade.from} → ${p.upgrade.to}`
       : p.downgrade ? `Planned downgrade service ${p.service} ${p.downgrade.from} → ${p.downgrade.to}`
         : `Planned reinstall service ${p.service} ${p.version}`;
-  const lines = [`${head} (${p.platform}, ${p.scope}) as instance ${p.instance}`,
+  // The instance is a value the caller typed unless it is the default, and the plan never repeats
+  // a typed value; the paths below embed it and are redacted with the rest of the line.
+  const instance = p.instance_typed ? NOT_SHOWN : p.instance;
+  const lines = [`${head} (${p.platform}, ${p.scope}) as instance ${instance}`,
     `  signature: key ${p.signature.keyId}, "${p.signature.trustedComment}"`];
   if (!c) {
     if (p.user) lines.push(`  user: create system user ${p.user.name} (${p.user.shell})`);
@@ -430,5 +518,5 @@ export function humanPlan(p) {
   if (p.lock && p.lock.state === "stale") lines.push(`  lock ${p.record}.lock is stale (${p.lock.reason}): install takes it over`);
   for (const f of p.leftovers || []) lines.push(`  exists, not recorded: ${f} (left by an interrupted install; install adopts it)`);
   lines.push(`  record ${p.record}`);
-  return lines.join("\n");
+  return (p.instance_typed ? lines.map((l) => redactInstance(l, p.instance)) : lines).join("\n");
 }

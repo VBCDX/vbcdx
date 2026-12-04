@@ -175,7 +175,6 @@ export function executePlan(plan, { readManifest: read = readManifest } = {}) {
       // unless --force. Its manifest entry goes with the file.
       for (const r of removals) {
         const res = applyRemoval({ absPath: r.destination, recordedDigest: r.digest, force: plan.force });
-        if (res.action === "absent") continue;
         delete manifest.files[r.destination];
         report.removals.push({ role: r.role, destination: r.destination, action: res.action });
       }

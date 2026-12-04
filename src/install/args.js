@@ -1,7 +1,8 @@
 // Argument parsing for the `vbcdx` front door.
 //
 //   vbcdx install <agent|skill|tool> <name>[,<name>...] --harness=<h> [options]
-//   vbcdx remove  <agent|skill|tool> <name>             --harness=<h> [options]
+//   vbcdx install mcp <org> [--instance <i>]            --harness=<h> [options]
+//   vbcdx remove  <agent|skill|tool|mcp> <name>         --harness=<h> [options]
 //   vbcdx list | doctor                                 --harness=<h> [--env=...] [--scope=...]
 //   vbcdx packs                                         [--pack=...] [--json]
 //
@@ -15,7 +16,12 @@ import { HARNESSES, isSafeId } from "../roles/registry.js";
 import { configError } from "../errors.js";
 import { shownOption, shownWord, unexpectedArgument } from "../shown.js";
 
-export const KINDS = Object.freeze(["agent", "skill", "tool"]);
+export const KINDS = Object.freeze(["agent", "skill", "tool", "mcp"]);
+
+// An org id as the sidecar's relay takes it in `--org` (VBCDX/vbcdx-core
+// crates/vbcdx-mcp-relay): it also names the harness's MCP server (`vbcdx-<org>`), so the
+// shape is checked here, before any path or config key is built from it.
+export const ORG_RE = /^[A-Za-z0-9_-]{1,64}$/;
 
 function parseAgents(raw) {
   const out = [];
@@ -38,7 +44,7 @@ export function parseVbcdxArgs(argv) {
   const positional = [];
   const positionAt = []; // each positional's 1-based position after `vbcdx`, for errors
   const opts = { command, harness: null, scope: null, env: null, packs: [], overlays: [], force: false, dryRun: false, quiet: false, json: false,
-    lock: null, sources: null, store: null };
+    lock: null, sources: null, store: null, instance: null };
   for (const [i, arg] of rest.entries()) {
     if (!arg.startsWith("--")) {
       positional.push(arg);
@@ -65,6 +71,7 @@ export function parseVbcdxArgs(argv) {
       case "--sources": opts.sources = need(); break;
       case "--store": opts.store = need(); break;
       case "--overlay": opts.overlays.push(need()); break;
+      case "--instance": opts.instance = need(); break;
       case "--force": opts.force = flag(); break;
       case "--dry-run": opts.dryRun = flag(); break;
       case "--quiet": opts.quiet = flag(); break;
@@ -75,13 +82,16 @@ export function parseVbcdxArgs(argv) {
 
   if (command === "install" || command === "remove") {
     const [kind, name, ...extra] = positional;
-    if (!KINDS.includes(kind)) throw configError(`${command} needs a kind: agent, skill or tool.`);
+    if (!KINDS.includes(kind)) throw configError(`${command} needs a kind: agent, skill, tool or mcp.`);
     if (!name) throw configError(`${command} ${kind} needs a name.`);
     if (extra.length) throw configError(unexpectedArgument(positionAt[2]));
     opts.kind = kind;
     if (kind === "agent") {
       opts.names = parseAgents(name);
       if (command === "remove" && opts.names.length !== 1) throw configError("remove agent takes one agent ID.");
+    } else if (kind === "mcp") {
+      if (!ORG_RE.test(name)) throw configError(`${command} mcp needs an org id: 1-64 of A-Z a-z 0-9 _ -.`);
+      opts.names = [name];
     } else {
       if (name.includes(",")) throw configError(`${command} ${kind} takes one name.`);
       opts.names = [name];
@@ -108,6 +118,7 @@ export function parseVbcdxArgs(argv) {
   const takesPacks = command === "packs" || (command === "install" && (opts.kind === "agent" || opts.kind === "skill"));
   if (opts.packs.length && !takesPacks) throw configError(`${command}${opts.kind ? ` ${opts.kind}` : ""} does not take --pack.`);
   if (opts.overlays.length && !(command === "install" && opts.kind === "agent")) throw configError("Only install agent takes --overlay.");
+  if (opts.instance !== null && !(command === "install" && opts.kind === "mcp")) throw configError("Only install mcp takes --instance.");
   if (command === "packs") {
     for (const k of ["harness", "scope", "env"]) {
       if (opts[k] !== null) throw configError(`packs does not take --${k}.`);

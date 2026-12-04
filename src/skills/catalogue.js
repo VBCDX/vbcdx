@@ -89,7 +89,7 @@ export function buildSkillCatalogue(packs) {
       documents.set(entry, Object.freeze({ file: entry, content: readFileSync(full, "utf8"), pack: pack.name }));
     }
   }
-  const sorted = (m) => new Map([...m].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)));
+  const sorted = (m) => new Map([...m].sort(([a], [b]) => (a < b ? -1 : 1)));
   for (const cat of bySlug.values()) cat.skills = sorted(cat.skills);
   return Object.freeze({ bySlug, documents: sorted(documents) });
 }

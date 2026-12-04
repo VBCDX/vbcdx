@@ -100,6 +100,16 @@ export function renderMcpEntry(harness, declaration, launch) {
   }
 }
 
+/**
+ * The launch of the sidecar's MCP server: the shipped relay, pointed at this instance's main
+ * socket and at the org whose granted tools it lists and calls. The relay reads no environment
+ * and no file but the socket and sends no `Authorization` (VBCDX/vbcdx-core
+ * `crates/vbcdx-mcp-relay`), so the entry a harness gets holds no credential.
+ */
+export function relayLaunch({ relay, socket, org }) {
+  return { command: relay, args: ["--socket", socket, "--org", org] };
+}
+
 /** Absolute SKILL.md destination for a skill, or null when the harness has no skill location. */
 export function skillTarget(ctx, skillName) {
   const { harness, scope, config, worktreeRoot, home } = ctx;

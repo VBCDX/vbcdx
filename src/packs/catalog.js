@@ -18,6 +18,30 @@ import { PACK_DECLARATION_FILE, readPack } from "./load.js";
 import { composeRoles, overlayShipsPack, readOverlay } from "../overlays/overlay.js";
 
 /**
+ * How a clash names a pack: by the source it was loaded from, never by its directory. Two packs
+ * with the same name are, by definition, two different sources, and a directory under a typed
+ * `--store` reaches the message as `<argument N>` twice (src/shown.js), leaving a reader with
+ * two identical labels. What is printed here is the source kind and its ref, which is a name.
+ */
+function sourceLabel(pack) {
+  const s = pack.source;
+  if (s && s.kind === "git") return `git source ${s.name}@${String(s.ref).slice(0, 7)}`;
+  if (s && s.kind === "dir" && s.name) return `dir source ${s.name}`;
+  if (s && s.kind === "overlay") return `overlay ${s.name}`;
+  if (s && s.kind === "npm") return `npm package ${s.name}@${pack.version}`;
+  return `package ${pack.package}@${pack.version}`;
+}
+
+/**
+ * A pack the lock names, with where it came from: a git source keeps the commit it was fetched at
+ * (the short form is what an error quotes), a dir source its lock name.
+ */
+function lockEntry(lock, name) {
+  const s = lockedSource(lock, name, "agents", "agent pack");
+  return { spec: undefined, dir: s.absDir, source: s.sha ? { kind: "git", name: s.name, ref: s.sha } : { kind: "dir", name: s.name } };
+}
+
+/**
  * Build a catalogue from read packs (in the order given). Each role's prompt is composed
  * with the overlays given: its slots filled, the overlays' rules appended
  * and its variables expanded. With no overlay a prompt that uses no slot or variable is
@@ -28,9 +52,9 @@ export function buildCatalog(packs, { overlays = [] } = {}) {
   const names = new Map();
   for (const pack of packs) {
     if (names.has(pack.name)) {
-      throw configError(`Two agent packs are named ${pack.name}: ${names.get(pack.name)} and ${pack.dir}. Load only one of them.`);
+      throw configError(`Two agent packs are named ${pack.name}: ${names.get(pack.name)} and ${sourceLabel(pack)}. Load only one of them.`);
     }
-    names.set(pack.name, pack.dir);
+    names.set(pack.name, sourceLabel(pack));
     for (const role of pack.roles) {
       const other = roles.get(role.id);
       if (other) throw configError(`Role ${role.id} is in two agent packs, ${other.pack} and ${pack.name}. Load only one of them.`);
@@ -73,21 +97,23 @@ export function loadCatalog(specs = [], { cwd = process.cwd(), home, packageRoot
     // (or a local path, which is never fetched); with none, every agent pack in the lock.
     located = specs.length
       ? specs.map((spec) => (isLocalPath(spec)
-        ? { spec, dir: locatePackageDir(spec, { cwd, home, what: "agent pack" }) }
-        : { spec: undefined, dir: lockedSource(lock, spec, "agents", "agent pack").absDir }))
-      : lock.sources.filter((s) => s.kinds.includes("agents")).map((s) => ({ spec: undefined, dir: s.absDir }));
+        ? { spec, dir: locatePackageDir(spec, { cwd, home, what: "agent pack" }), source: { kind: "dir" } }
+        : lockEntry(lock, spec)))
+      : lock.sources.filter((s) => s.kinds.includes("agents")).map((s) => lockEntry(lock, s.name));
   } else if (specs.length) {
-    located = specs.map((spec) => ({ spec, dir: locatePackageDir(spec, { cwd, home, packageRoot, npmGlobalRoot, what: "agent pack" }) }));
+    located = specs.map((spec) => ({ spec, dir: locatePackageDir(spec, { cwd, home, packageRoot, npmGlobalRoot, what: "agent pack" }),
+      source: { kind: "npm", name: spec } }));
   } else {
-    located = findPackagesWith(PACK_DECLARATION_FILE, { cwd, packageRoot, npmGlobalRoot }).map(({ name, dir }) => ({ spec: name, dir }));
+    located = findPackagesWith(PACK_DECLARATION_FILE, { cwd, packageRoot, npmGlobalRoot })
+      .map(({ name, dir }) => ({ spec: name, dir, source: { kind: "npm", name } }));
   }
-  for (const o of overlays) if (overlayShipsPack(o)) located.push({ spec: undefined, dir: o.dir });
+  for (const o of overlays) if (overlayShipsPack(o)) located.push({ spec: undefined, dir: o.dir, source: { kind: "overlay", name: o.name } });
   const seen = new Set();
   const packs = [];
-  for (const { spec, dir } of located) {
+  for (const { spec, dir, source } of located) {
     if (seen.has(dir)) continue; // the same pack named twice (by name and by path)
     seen.add(dir);
-    packs.push(readPack(dir, { spec }));
+    packs.push(readPack(dir, { spec, origin: source }));
   }
   if (!packs.length && !allowEmpty) {
     const lines = [

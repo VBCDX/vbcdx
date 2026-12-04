@@ -28,7 +28,7 @@ const NPM_TIMEOUT_MS = 10 * 60 * 1000;
 export const DEFAULT_NPM_REGISTRY = "https://registry.npmjs.org/";
 // What npm may see of the caller's environment: where programs are, and how to reach the
 // network. Nothing else, so a ${VAR} in any npm config has no secret to expand.
-const NPM_PASSTHROUGH = ["PATH", "HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "NO_PROXY", "no_proxy"];
+export const NPM_PASSTHROUGH = ["PATH", "HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "NO_PROXY", "no_proxy"];
 
 /**
  * The environment `npm ci` runs with in a fetched tree: the tree is source

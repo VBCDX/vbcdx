@@ -28,6 +28,69 @@ a database URL with a password) is readable by the service's group. An
 enrollment token is written to a 0600 file and never printed. Passwords are read from stdin or from
 a 0600 file, never from the command line.
 
+### A uid bound to a principal
+
+A binding stores no secret. It says that on one enrolled sidecar, in one organization, a local uid
+acts as one user or agent: a row in the control plane's `peer_bindings` table, keyed on the sidecar
+and the organization, so a uid bound on one sidecar means nothing on another.
+
+It is made on the sidecar's **admin socket only**: `vbcdx config service sidecar auth bind`, with
+`auth unbind` and `auth bindings` beside it, and all three answer 403 on the main socket. With no
+`--uid`, the binding is the caller's own uid, the one the sidecar read from their connection, to
+themselves. An org admin (an Owner or userAdmin) may instead name a different uid with `--uid N`,
+but only to an agent of that organization: `--uid` without `--agent` is refused, because nobody
+binds another uid to a person. What guards a binding is not that a uid can't be named, but who may
+make one, from where, and with what proof: every binding op needs a signed-in person's session and
+is served only on the sidecar host's admin socket, and naming a different uid also needs an Owner
+or userAdmin of the organization, aimed at an agent. An agent cannot make or change one: its tool
+calls carry no session, and every binding op needs one.
+
+A bound uid may make **tool calls** on the main socket with no `Authorization` header, and nothing
+else: every other main-socket op still needs a session. At call time the uid is the one the sidecar
+read from the connection the call arrived on (`SO_PEERCRED`); the call names no uid, and the
+binding made on the admin socket is what gives that uid a principal. The `vbcdx-local-peer` header
+carries it to the control plane, and it is authority only from the sidecar's tunnel peer, which
+sets it from the peer's credentials and never copies one a client sent.
+
+**The boundary is the sidecar, not the relay.** `vbcdx install mcp <org>` writes the harness an
+entry for the shipped `vbcdx-mcp-relay`, which connects to the sidecar's main socket and forwards
+MCP requests. The relay holds no credential and names no principal: the sidecar answers it exactly
+as it answers any other process of that uid that opens the socket, so a uid that skips the relay
+and connects directly gets the same binding and nothing more. What the relay buys is the stdio
+transport the harness needs, not a narrower grant. If a harness must reach only some tools, give
+that uid a principal with those grants (or run the agent as another user), not a different relay.
+
+The entry the installer writes for it holds no `env`, `headers` or `url`: it is the relay's
+absolute path, `--socket <the instance's main socket>` and `--org <org>`. The relay reads no
+environment and no file but the socket. The organization the entry names is not authority the
+relay or the installer grants, and this installer does not check it: the control plane resolves the
+caller's binding on every call and scopes it to the org in the request's path. That check is
+`vbcdx-core`'s: `crates/vbcdx-control/tests/bindings.rs`
+(`a_binding_names_the_caller_of_a_tool_call_and_of_nothing_else`) refuses a uid with no binding,
+and the same uid sent for another org; `crates/vbcdx-sidecar/tests/mcp.rs`
+(`no_peer_and_no_binding_get_nothing`) refuses a caller it cannot name, and a uid the control plane
+has no binding for, before anything is resolved or sent.
+
+Uid 0 is never bound, and neither is an overflow uid: 65534, or this host's own when it was changed
+(`/proc/sys/kernel/overflowuid`), which is what every process from outside the sidecar's user
+namespace reads as. The control plane refuses all three (`vbcdx-core`
+`crates/vbcdx-control/src/store.rs`, `bindable_uid`), and a sidecar never vouches for its own host's
+overflow uid (`crates/vbcdx-sidecar/src/api.rs`, `vouched_uid`), so such a caller has no uid a
+binding could act for.
+
+### A connection passed to another process
+
+A tool call is named by the uid that opened the connection, so a connection passed on is authority
+passed on. From VBCDX/vbcdx-core `docs/tool-calls.md`:
+
+> Any process holding that connection, passed to it (`SCM_RIGHTS`) or inherited, acts as that user,
+> and any process running as that user can reach the same tools with or without the relay. Identity
+> is per OS user: run roles that need different grants as different users, and never pass the
+> connection to another user's process.
+
+Each relay process opens its own connection and keeps it open; after a drop, its next message opens
+a new one, and no message is sent twice (`docs/tool-calls.md:139-143`).
+
 ## How a tool's key travels
 
 This is the only way a tool gets a key from Keyhole. The installer writes no credential file,
@@ -111,6 +174,15 @@ logs a path's values, a query, a header value, a body or a token. A request to a
 ping or an enrollment isn't logged; a request refused because its peer is revoked is. So the
 control plane alone can show what a sidecar did on its routes, including the refusals after its
 revoke.
+
+### A uid binding
+
+- `auth unbind` ends one at once: that uid's next tool call on the sidecar is refused unless it
+  carries a session. A binding made with a `ttl` also ends by itself.
+- Suspending a member or revoking the sidecar ends it at the next call. Revoking a sidecar deletes
+  every binding made on it.
+- Removing a person, or deleting an organization, deletes that principal's bindings in the same
+  transaction, so nothing outlives the principal it stands for.
 
 ## What this release doesn't protect against
 

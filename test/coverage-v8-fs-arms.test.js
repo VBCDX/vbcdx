@@ -16,21 +16,17 @@
 //   safe-writer.js:505     the lock is removed between a failed O_EXCL open and the judge:
 //                          the attempt is retried, not reported as another holder
 //
-// FIVE ARMS ARE NOT HERE because no real invocation reaches them at this commit, without a
-// product change:
-//   hermes-config.js:86    the equal-key arm of the path sort — only a duplicated owned_paths
-//                          list reaches it, and it is inert: equal keys are byte-identical
-//                          entries, so no inversion of the arm can change the digest and no
-//                          test can fail on it. Taken-but-unpinnable, not a missing test.
-//   hermes-config.js:144   a parse error with no message — the yaml package only throws
-//                          Error instances carrying a message, and its ESM export cannot be
-//                          stubbed from a test.
-//   hermes-config.js:190   a merge error with no message — same: the only throws here are
-//                          Error/YAMLParseError instances with a message.
-//   safe-writer.js:320     a /proc/<pid>/stat with no field 22 — Linux always writes it.
-//   safe-writer.js:405     no /proc start time — this host always has /proc.
-// The two /proc arms are coverable only by mocking /proc itself; that is reported to the PM,
-// not forced here.
+// Neither file's arms in that list is left for another file any more:
+//   hermes-config.js:86    taken by test/coverage-v11-fs-arms.test.js with a duplicated
+//                          owned_paths list. Equal keys are byte-identical entries, so no
+//                          inversion of the arm can change the digest: taken, unpinnable by
+//                          mutation.
+//   safe-writer.js:320     taken by test/coverage-v11-fs-arms.test.js by mocking the reader
+//   safe-writer.js:405     (node:fs + syncBuiltinESMExports, the v10 seam), not /proc itself:
+//                          the arm is the read failing or returning a short line, which is what
+//                          a host without /proc does.
+//   hermes-config.js:144   deleted in that change: the yaml package only throws Error instances
+//   hermes-config.js:190   carrying a message, so the `: err` fallback was dead code.
 
 import { test } from "node:test";
 import assert from "node:assert/strict";

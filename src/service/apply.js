@@ -7,7 +7,7 @@
 // was written, keeping (and naming) anything edited since. All host access goes through
 // `sys` (system.js).
 
-import { chmodSync, closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readlinkSync, renameSync,
+import { chmodSync, closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readlinkSync, renameSync,
   rmdirSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { parse as tomlParse } from "smol-toml";
@@ -17,7 +17,7 @@ import { readManifest, writeManifest } from "../fs/manifest.js";
 import { EXIT, InstallerError, conflictError, configError, filesystemError, subprocessError } from "../errors.js";
 import { SEMVER, SERVICES } from "./artifact.js";
 import { SECRET_PREFIXES } from "./scan.js";
-import { CONTROL_CA, INSTANCE_RE, PROFILES, layout, parseListen, recordFile } from "./plan.js";
+import { CONTROL_CA, INSTANCE_RE, PROFILES, layout, parseListen, recordFile, unixConn } from "./plan.js";
 import { compareVersions } from "./areas.js";
 
 const key = (service, instance) => `${service}:${instance}`;
@@ -58,7 +58,7 @@ function checkConfig(sys, plan) {
       return null;
     }
   }
-  const said = r.stderr ? r.stderr.trim().split("\n").pop() : "";
+  const said = r.stderr ? safeLine(r.stderr.trim().split("\n").pop()) : "";
   const line = `The ${plan.service} refuses the config install wrote (${SERVICES[plan.service].daemon} check exited ${r.status}); nothing was started.`;
   throw subprocessError(line, { lines: [line, ...(said ? [said] : [])] });
 }
@@ -134,11 +134,14 @@ function serverLink(sys, plan, cert, undo, done = []) {
 }
 
 // What install reports about the link: the files, and the next step while the certificate is missing.
+// The command names every flag `services add` requires, including the manifest; the sentence says
+// where that file comes from and points at the doc line that carries the full command (the control
+// plane's own --instance and --instance-dir are its state, which this installer cannot know).
 function linkReport(plan, hasCert) {
   const L = plan.link;
   return { key: L.key, csr: L.csr, cert: hasCert ? L.cert : null, link_listen: L.listen, control_url: L.control_url,
     ...(L.control_ca ? { control_ca: L.control_ca } : {}),
-    next: hasCert ? null : `On the control host: ${L.services_add}; then rerun this install with --service-cert ${SERVICES[plan.service].daemon}.crt.` };
+    next: hasCert ? null : `On the control host: ${L.services_add} (this package ships that manifest at ${L.manifest}; ${L.doc} has the full command and the control-plane flags); then rerun this install with --service-cert ${SERVICES[plan.service].daemon}.crt.` };
 }
 
 // Redeem a one-time enrollment token for the tunnel credentials (`vbcdx-sidecar enroll
@@ -267,6 +270,11 @@ export function safeLine(text) {
   t = t.replace(/(?<![A-Za-z0-9])([A-Za-z0-9_-]*(?:token|key|secret|password|passwd|pw|auth|credential)s?)=\S+/gi, "$1=[redacted]")
     .replace(/\bBearer\s+\S+/gi, "Bearer [redacted]")
     .replace(/(postgres(?:ql)?:\/\/[^\s/@:]*:)[^\s/@]*@/gi, "$1[redacted]@")
+    // A JSON pair is the same secret in another shape (`{"token":"…"}`): the name stays,
+    // the value goes. A daemon's error can carry its request body, so this matters as much as
+    // key=value does.
+    .replace(/(["'])([A-Za-z0-9_-]*(?:token|key|secret|password|passwd|pw|auth|credential)s?)\1(\s*:\s*)"(?:[^"\\\n]|\\.)*"/gi,
+      '$1$2$1$3"[redacted]"')
     .replace(/\S+/g, (w) => (SECRET_PREFIXES.some((p) => w.includes(p)) ? "[redacted]" : w))
     // No "/" in the run: a long path (/var/lib/vbcdx/…) is not a secret.
     .replace(/[A-Za-z0-9+_=-]{32,}/g, "[redacted]");
@@ -395,8 +403,13 @@ export function validateRecord(k, rec, { scope, home }) {
   if (typeof rec.platform !== "string" || !/^[a-z0-9-]+$/.test(rec.platform)) throw bad("platform");
   if (typeof rec.signer !== "string" || !/^[0-9A-F]{16}$/.test(rec.signer)) throw bad("signer");
   const L = layout({ service: rec.service, instance: rec.instance, version: rec.version, scope, home });
-  const binaries = Array.isArray(rec.binaries) && rec.binaries.length === svc.binaries.length
-    && rec.binaries.every((b, i) => fieldsAre(b, ["name", "path", "sha256"]) && b.name === svc.binaries[i]
+  // The record names the binaries install wrote, in order. A release signed before the relay
+  // existed has none, so a record from then is the required list alone: a prefix, never a
+  // different set or an order of its own.
+  const names = [...svc.binaries, ...(svc.relay ? [svc.relay] : [])];
+  const binaries = Array.isArray(rec.binaries) && rec.binaries.length >= svc.binaries.length
+    && rec.binaries.length <= names.length
+    && rec.binaries.every((b, i) => fieldsAre(b, ["name", "path", "sha256"]) && b.name === names[i]
       && b.path === join(L.versionDir, b.name) && HEX64.test(b.sha256));
   if (!binaries) throw bad("binaries");
   if (!same(rec.symlink, { path: L.current, target: rec.version })) throw bad("symlink");
@@ -957,8 +970,8 @@ export function newestVersion(versions) {
 }
 
 function summary(plan) {
-  return { service: plan.service, instance: plan.instance, version: plan.version, scope: plan.scope,
-    unit: plan.unit ? plan.unit.name : null, listen: plan.listen, started: plan.start };
+  return { service: plan.service, instance: plan.instance, instance_typed: Boolean(plan.instance_typed),
+    version: plan.version, scope: plan.scope, unit: plan.unit ? plan.unit.name : null, listen: plan.listen, started: plan.start };
 }
 
 const PUBLIC_RECORD_MAX = 4096;
@@ -1020,13 +1033,31 @@ export function systemSidecar(sys, instance) {
   } catch {
     throw untrusted("is not JSON");
   }
-  const ok = fieldsAre(r, ["schema", "service", "instance", "version", "vbcdx_svc"]) && r.schema === 1 && r.service === "sidecar"
-    && r.instance === instance && typeof r.version === "string" && SEMVER.test(r.version)
+  // A record from before the relay and the socket were named holds neither; one written since
+  // names the socket, and the relay when the release carried it. The field set is exact for
+  // whichever shape, so nothing else can ride along.
+  const hasRelay = Object.hasOwn(r, "vbcdx_mcp_relay");
+  const hasSocket = Object.hasOwn(r, "socket");
+  const L = typeof r.version === "string" && SEMVER.test(r.version)
+    ? layout({ service: "sidecar", instance, version: r.version, scope: "system", home: "/" }) : null;
+  const ok = fieldsAre(r, ["schema", "service", "instance", "version", "vbcdx_svc",
+    ...(hasRelay ? ["vbcdx_mcp_relay"] : []), ...(hasSocket ? ["socket"] : [])])
+    && r.schema === 1 && r.service === "sidecar"
+    && r.instance === instance && L !== null
     && fieldsAre(r.vbcdx_svc, ["path", "sha256"]) && typeof r.vbcdx_svc.sha256 === "string" && HEX64.test(r.vbcdx_svc.sha256)
-    && r.vbcdx_svc.path === join(layout({ service: "sidecar", instance, version: r.version, scope: "system", home: "/" }).versionDir, "vbcdx-svc");
+    && r.vbcdx_svc.path === join(L.versionDir, "vbcdx-svc")
+    && (!hasRelay || (fieldsAre(r.vbcdx_mcp_relay, ["path", "sha256"])
+      && typeof r.vbcdx_mcp_relay.sha256 === "string" && HEX64.test(r.vbcdx_mcp_relay.sha256)
+      && r.vbcdx_mcp_relay.path === join(L.versionDir, "vbcdx-mcp-relay")))
+    // A socket directly in the instance's runtime directory, never the admin socket.
+    && (!hasRelay || hasSocket)
+    && (!hasSocket || (typeof r.socket === "string" && dirname(r.socket) === L.runDir
+      && r.socket !== L.adminSocket && r.socket.endsWith(".sock")));
   if (!ok) throw untrusted("has unexpected contents");
-  return { service: "sidecar", instance, version: r.version, scope: "system",
-    binaries: [{ name: "vbcdx-svc", path: r.vbcdx_svc.path, sha256: r.vbcdx_svc.sha256 }] };
+  return { service: "sidecar", instance, version: r.version, scope: "system", socket: hasSocket ? r.socket : L.socket,
+    relay: hasRelay ? { name: "vbcdx-mcp-relay", path: r.vbcdx_mcp_relay.path, sha256: r.vbcdx_mcp_relay.sha256 } : null,
+    binaries: [{ name: "vbcdx-svc", path: r.vbcdx_svc.path, sha256: r.vbcdx_svc.sha256 },
+      ...(hasRelay ? [{ name: "vbcdx-mcp-relay", path: r.vbcdx_mcp_relay.path, sha256: r.vbcdx_mcp_relay.sha256 }] : [])] };
 }
 
 function notInstalledForYou(instance, where, rest) {
@@ -1039,6 +1070,27 @@ export function findRecord(sys, where, service, instance) {
   const rec = readServices(sys, where).services[key(service, instance)];
   if (!rec) throw configError(`No ${service} instance "${instance}" is installed: vbcdx install service ${service}.`);
   return rec;
+}
+
+/** The owned paths this remove deletes: the ones still byte-identical to what install wrote. */
+function deletedBy(owned, sys) {
+  return new Set(owned.filter((f) => hashOf(sys.path(f.path)) === f.sha256).map((f) => sys.path(f.path)));
+}
+
+/**
+ * What remove does with an instance's config directory, decided on lstat (a symlink is never
+ * followed) and read as a directory only when it is one: "clear" when every entry is a path this
+ * remove deletes, "keep" when anything else is in it or it is not a directory, null when absent.
+ */
+function confDirState(dir, deleted) {
+  let st;
+  try {
+    st = lstatSync(dir);
+  } catch {
+    return null;
+  }
+  if (!st.isDirectory()) return "keep";
+  return readdirSync(dir).every((name) => deleted.has(join(dir, name))) ? "clear" : "keep";
 }
 
 /**
@@ -1073,6 +1125,12 @@ export function applyRemove({ where, service, instance, wipe, dryRun }, sys) {
     if (!others.length) actions.push(`delete ${L.current}`);
     if (repoint) actions.push(`point ${L.current} at ${repoint}`);
     if (wipe) actions.push(`delete ${L.state} (state and held credentials)`);
+    // A system instance's config directory is install's own, but remove never deletes a directory
+    // tree: it goes only when this removal empties it, by rmdir, and a symlinked one is never
+    // followed (lstat here, as for each file above). Anything left in it is named instead.
+    const confAfter = rec.scope === "system" ? confDirState(sys.path(L.confDir), deletedBy(owned, sys)) : null;
+    if (confAfter === "clear") actions.push(`delete ${L.confDir} (empty)`);
+    else if (confAfter === "keep") actions.push(`keep ${L.confDir} (it holds files this remove did not write)`);
     // Without --wipe the state stays, and so does what it holds (keys, the CA, the database): say so.
     const state_kept = !wipe && existsSync(sys.path(L.state)) ? L.state : null;
     if (dryRun) return { write: false, dryRun: true, actions, kept, state_kept };
@@ -1090,6 +1148,10 @@ export function applyRemove({ where, service, instance, wipe, dryRun }, sys) {
     if (!others.length) rmSync(sys.path(L.current), { force: true });
     if (repoint) setLink(sys, L.current, repoint);
     if (wipe) rmSync(sys.path(L.state), { recursive: true, force: true });
+    // Empty after this removal only, by rmdir, never recursive. If something put a file here
+    // between the plan and this point, rmdir fails and nothing else has run: the record stays and
+    // a rerun takes it from the top.
+    if (confAfter === "clear") rmdirSync(sys.path(L.confDir));
     delete services[key(service, instance)];
     return { removed: true, actions, kept, state_kept };
   });
@@ -1154,7 +1216,7 @@ export function doctorService(sys, rec, { probe = () => null } = {}) {
     // and the control CA and the KEK), as the unit's user.
     const argv = rec.service === "keyhole-server" ? ["--env-file", rec.files[0].path, "check"] : ["check", "--env-file", rec.files[0].path];
     const r = sys.run("runuser", ["-u", PROFILES[rec.service].user, "--", sys.path(rec.binaries[0].path), ...argv]);
-    const said = (r.status === 0 ? r.stdout : r.stderr || "").trim().split("\n").pop();
+    const said = safeLine((r.status === 0 ? r.stdout : r.stderr || "").trim().split("\n").pop());
     check(`${daemon} check`, r.status === 0, said || `${daemon} check exited ${r.status}`);
   }
   if (rec.unit) {
@@ -1195,7 +1257,7 @@ export function doctorService(sys, rec, { probe = () => null } = {}) {
       const d = JSON.parse(r.stdout).control_plane.dial;
       if (r.status === 0 && d && d.ok === true && typeof d.sidecar_id === "string") dial = d;
     } catch { /* no summary: not ok */ }
-    const said = (r.stderr || "").trim().split("\n").pop();
+    const said = safeLine((r.stderr || "").trim().split("\n").pop());
     check("control plane tunnel (check --dial)", dial !== null,
       dial ? `reached as sidecar ${dial.sidecar_id}` : said || `check --dial exited ${r.status} with no dial result`);
     // The running daemon's own tunnel, not a fresh dial from disk: is it connected, and as
@@ -1208,9 +1270,11 @@ export function doctorService(sys, rec, { probe = () => null } = {}) {
       const l = JSON.parse(lr.stdout).control_plane.live;
       if (lr.status === 0 && l && l.ok === true && typeof l.sidecar_id === "string") live = l;
     } catch { /* no summary: not ok */ }
-    const lsaid = (lr.stderr || "").trim().split("\n").pop();
+    // The release test reads the raw line; what the doctor shows is the safe form of it.
+    const lsaidRaw = (lr.stderr || "").trim().split("\n").pop();
+    const lsaid = safeLine(lsaidRaw);
     const name = "control plane tunnel (daemon, check --live)";
-    if (lr.status === 2 && /unknown argument/.test(lsaid)) {
+    if (lr.status === 2 && /unknown argument/.test(lsaidRaw)) {
       // A sidecar release from before check --live: say so rather than fail every older install.
       check(name, true, "not checked: this vbcdx-sidecar is older than check --live");
     } else if (live && dial && live.sidecar_id !== dial.sidecar_id) {
@@ -1282,18 +1346,85 @@ export function serviceAction(sys, rec, action, { follow = false } = {}) {
 }
 
 /**
+ * The sockets the record's own instance uses, as `{ socket, admin }`: read back from the config
+ * install wrote (the record's first file, hash-checked), so a user-scope install names the
+ * socket it was given at install time and never recomputes one from the caller's
+ * XDG_RUNTIME_DIR. Null when the config is not the file install wrote any more: doctor already
+ * fails that record, and the child then keeps its own default. Null for a system public record
+ * too: it has no `files` (its config is root's) and so carries no `listen`, while a system
+ * install may listen anywhere in its run directory. The layout's default name would then point
+ * the child at a socket the daemon never made, and since VBCDX_SIDECAR outranks the child's own
+ * profile that would break a custom-listen install which worked before it. Naming nothing leaves
+ * a default install on that same path and a custom-listen install on its profile.
+ */
+function configSockets(sys, rec) {
+  if (Array.isArray(rec.files) && rec.files.length) {
+    const sockets = socketsOf(sys, rec);
+    return rec.service === "sidecar" && sockets && sockets.length === 2 ? { socket: sockets[0][1], admin: sockets[1][1] } : null;
+  }
+  // No files: only systemSidecar's public record (service "sidecar", scope "system"); its config is
+  // root's, so it carries no listen and the installer cannot know where that instance listens.
+  return null;
+}
+
+/** `/run/vbcdx/default.sock` → `/run/vbcdx/default.admin.sock`, the name vbcdx-svc derives itself. */
+function adminSocketBeside(socket) {
+  const i = socket.lastIndexOf("/") + 1;
+  const name = socket.slice(i);
+  return `${socket.slice(0, i)}${name.endsWith(".sock") ? name.slice(0, -".sock".length) : name}.admin.sock`;
+}
+
+/**
  * `vbcdx config service <svc> …`: run this instance's own vbcdx-svc as `vbcdx-svc <svc> …`. `argv`
  * starts at the service name; the secret scan has already run on the whole command line. It runs
  * on the installer's own terminal (`inherit`: stdin, stdout and stderr are vbcdx-svc's, and the
  * exit code is its own), with the caller's VBCDX_* settings (`vbcdxEnv`).
+ *
+ * The endpoint is the one the record it chose belongs to. Without it vbcdx-svc would fall back to
+ * its own default, `vbcdx+unix:///run/vbcdx/{instance}.sock` — the system instance's — so a
+ * user-scope install would either find no socket or reach the system sidecar instead of its own.
+ *
+ * Precedence (core `vbcdx-config`: flags, environment, `--config`/a profile, the default; the
+ * admin socket: `--admin-socket`, `VBCDX_ADMIN_SOCKET`, beside the main socket): the caller's
+ * flags beat its own `VBCDX_*`, which beat the record's socket, which beats the child's profile,
+ * which beats the child's default. Each half is decided separately, and the admin half follows
+ * the main half: when the caller names the main endpoint (`--sidecar`, `--sidecar=`, or a
+ * non-empty `VBCDX_SIDECAR`), nothing is added for either half, so an admin op — the password
+ * and the session — reaches the sidecar the caller chose, never the record's instance. A caller
+ * who names only `--admin-socket` (or sets only `VBCDX_ADMIN_SOCKET`) still gets the record's
+ * main socket, so the reason this function exists holds. Otherwise the child gets the record's
+ * socket in its environment — the simplest form, and it needs no assumption about where
+ * arguments sit on the caller's line. A profile's `sidecar` therefore loses to it: the
+ * installer cannot read the child's profile store, it can read the record, and a wrong
+ * endpoint is the bug. The socket is not a secret.
  */
-export function configExec(sys, rec, argv) {
+export function configExec(sys, rec, argv, { env = process.env } = {}) {
   const svc = rec.binaries.find((b) => b.name === "vbcdx-svc");
   if (!svc) throw conflictError("This install has no vbcdx-svc binary.");
   const bin = sys.path(svc.path);
   if (hashOf(bin) !== svc.sha256) throw conflictError("vbcdx-svc does not match what install wrote: run vbcdx doctor --service sidecar.");
+  const own = {};
+  const set = (name, value) => {
+    if (typeof env[name] !== "string" || env[name] === "") own[name] = value;
+  };
+  // `--flag` or `--flag=value`: vbcdx-svc accepts both forms, so a caller's choice in either
+  // form is respected. `--` ends the caller's own options: after it every argument is the child's
+  // (index.js's instanceFrom stops there too), so a flag-shaped one decides nothing here.
+  const callerArgs = argv.slice(0, argv.includes("--") ? argv.indexOf("--") : argv.length);
+  const passes = (flag) => callerArgs.some((a) => a === flag || a.startsWith(`${flag}=`));
+  const callerMain = passes("--sidecar") || (typeof env.VBCDX_SIDECAR === "string" && env.VBCDX_SIDECAR !== "");
+  const callerAdmin = passes("--admin-socket");
+  const sockets = configSockets(sys, rec);
+  if (sockets) {
+    if (!callerMain) set("VBCDX_SIDECAR", unixConn(sockets.socket));
+    // Only when the main socket is the record's own, and only when the installed config puts the
+    // admin socket outside the name vbcdx-svc derives beside it (`/run/vbcdx/default.sock` →
+    // `/run/vbcdx/default.admin.sock`): a record's admin socket must never override a main
+    // endpoint the caller chose.
+    if (!callerMain && !callerAdmin && sockets.admin !== adminSocketBeside(sockets.socket)) set("VBCDX_ADMIN_SOCKET", sockets.admin);
+  }
   // The user's own command: it gets the caller's VBCDX_* settings, which no other command does.
-  return sys.run(bin, argv, { inherit: true, vbcdxEnv: true }).status;
+  return sys.run(bin, argv, { inherit: true, vbcdxEnv: true, ...(Object.keys(own).length ? { env: own } : {}) }).status;
 }
 
 /**

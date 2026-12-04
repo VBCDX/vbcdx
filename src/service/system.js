@@ -63,9 +63,11 @@ export function realSystem() {
     now: () => Date.now(),
     sleep: (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms),
     // `vbcdxEnv`: the command also gets the caller's VBCDX_* (only the user's own vbcdx-svc).
-    run(cmd, args, { inherit = false, input, cwd, vbcdxEnv = false } = {}) {
+    // `env`: variables added on top, after the caller's (`configExec` names the chosen record's
+    // socket) — the only way an installer-set value reaches the child.
+    run(cmd, args, { inherit = false, input, cwd, vbcdxEnv = false, env: extra = {} } = {}) {
       const home = process.geteuid() === 0 ? userInfo().homedir : undefined;
-      const env = runEnv(process.env, process.execPath, { vbcdx: vbcdxEnv, home });
+      const env = { ...runEnv(process.env, process.execPath, { vbcdx: vbcdxEnv, home }), ...extra };
       const r = spawnSync(cmd, args, { encoding: "utf8", env, stdio: inherit ? "inherit" : ["pipe", "pipe", "pipe"], input, cwd });
       if (r.error) return { status: 127, stdout: "", stderr: `${cmd}: ${r.error.code}` };
       return { status: r.status === null ? 1 : r.status, stdout: r.stdout || "", stderr: r.stderr || "" };
